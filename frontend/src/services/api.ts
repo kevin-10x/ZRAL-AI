@@ -1,7 +1,7 @@
 import { ApiError } from './apiError';
 export { ApiError } from './apiError';
 
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:8000/api/v1';
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api/v1';
 export type User = { id: string; full_name: string; email: string; is_active: boolean; created_at: string };
 export type Workspace = { id: string; name: string; description: string | null; workspace_type: 'personal' | 'team'; created_at: string; updated_at: string };
 export type TokenResponse = { access_token: string; token_type: string; expires_in: number };
