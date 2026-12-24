@@ -1,0 +1,35 @@
+{
+  "files": {
+    ".dockerignore": "c808b37f8ce5fe70fc904e78f00d46358fadfca3e362bfa922a7eac8c1d0e0f8",
+    "Dockerfile": "db5fc243746722d453cecb6c8d6de426dfb0f899764d905e6df5a87e36f0a163",
+    "docker-compose.yml": "2c993299a74d01c3bc16504ab6db2387ba2648f8ee0cac3e7989a36e46aa60ca"
+  },
+  "inspected": {
+    "api_prefix": "/api/v1",
+    "backend_entrypoint": "app.main:app",
+    "backend_port": 8000,
+    "backend_requirements": "backend/requirements.txt",
+    "frontend_api_base_url": "http://localhost:8000/api/v1",
+    "frontend_dev_port": 5173,
+    "frontend_entrypoint": "frontend/src/main.tsx",
+    "frontend_package": "zral-ai-frontend"
+  },
+  "project_root": "/home/zral/Zral AI/zral-ai",
+  "validation": {
+    "compose_cli": "unavailable",
+    "compose_cli_output": "",
+    "compose_yaml": "passed",
+    "dockerfile_static_lint": "passed",
+    "hadolint": "unavailable",
+    "hadolint_output": ""
+  },
+  "warnings": [
+    "The API port is not declared by the FastAPI source; Compose uses the port advertised by frontend/.env.example.",
+    "Vite preview is for local review of a production build, not a production web-server replacement.",
+    "Base images use version tags rather than immutable digests; pin digests before production use.",
+    "Backend requirements do not declare a Python version; the image uses Python 3.14, matching the workspace runtime.",
+    "Docker image builds were not executed; validation covers configuration only.",
+    "hadolint is unavailable; the built-in deterministic Dockerfile validator was used.",
+    "Docker Compose validation is unavailable; image builds and `docker compose config` could not be run."
+  ]
+}
