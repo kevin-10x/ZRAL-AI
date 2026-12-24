@@ -35,7 +35,10 @@ export default function ArchitectureStudio() {
         api.project(projectId), api.architectures(projectId), api.diagrams(projectId), api.requirements(projectId),
       ]);
       setProject(loadedProject); setArchitectures(loadedArchitectures); setDiagrams(loadedDiagrams); setRequirements(loadedRequirements);
-      const latestArchitecture = loadedArchitectures[loadedArchitectures.length - 1];
+      const latestArchitecture = loadedArchitectures.reduce<ArchitectureRecord | undefined>(
+        (best, item) => (!best || item.version > best.version ? item : best),
+        undefined,
+      );
       if (!architectureId && latestArchitecture) navigate(`/projects/${projectId}/architecture/${latestArchitecture.id}`, { replace: true });
     } catch (caught) { setError(toArchitectureError(caught)); }
     finally { setLoading(false); }
@@ -71,6 +74,39 @@ export default function ArchitectureStudio() {
     catch (caught) { setError(toArchitectureError(caught)); }
   }
 
+  async function reviewCurrent(nextStatus: ArchitectureRecord['status']) {
+    if (!architecture) return;
+    setError('');
+    try {
+      const updated = await api.reviewArchitecture(architecture.id, { status: nextStatus });
+      setArchitecture(updated);
+      setArchitectures((current) => current.map((a) => (a.id === updated.id ? updated : a)));
+      setGenerationMessage(`Architecture marked as ${nextStatus.replace('_', ' ')}.`);
+    } catch (caught) {
+      setError(toArchitectureError(caught));
+    }
+  }
+
+  async function generateDiagram(diagramType: 'use_case' | 'class' | 'sequence' | 'activity' | 'component' | 'deployment', title: string) {
+    if (!projectId || !architecture) return;
+    setError('');
+    try {
+      const created = await api.generateDiagram({
+        project_id: projectId,
+        architecture_id: architecture.id,
+        diagram_type: diagramType,
+        title: title.trim() || `${diagramType.replace('_', ' ')} diagram`,
+      });
+      const refreshed = await api.diagrams(projectId);
+      setDiagrams(refreshed);
+      const match = refreshed.find((d) => d.id === created.diagram_id) ?? null;
+      setSelectedDiagram(match);
+      setGenerationMessage(`Generated ${diagramType.replace('_', ' ')} diagram via Gemini.`);
+    } catch (caught) {
+      setError(toArchitectureError(caught));
+    }
+  }
+
   if (loading) return <Shell><LoadingState label="Loading Architecture Studio..." /></Shell>;
   if (!project) return <Shell><UnavailableState message={error || 'This project could not be found.'} /></Shell>;
   return <Shell>
@@ -88,23 +124,23 @@ export default function ArchitectureStudio() {
       <div className="architecture-layout">
         <section>
           {architecture ? <>
-            <ArchitectureSummary architecture={architecture} />
+            <ArchitectureSummary architecture={architecture} canReview={Boolean(canGenerate)} onReview={(next) => void reviewCurrent(next)} />
             <div className="architecture-tabs" role="tablist" aria-label="Architecture sections">{tabs.map((item) => <button key={item.id} role="tab" aria-selected={tab === item.id} className={tab === item.id ? 'active' : ''} onClick={() => setTab(item.id)}>{item.label}</button>)}</div>
             {detailLoading ? <LoadingState label="Loading architecture details..." /> : <ArchitectureTab architecture={architecture} tab={tab} requirements={requirements} />}
           </> : <EmptyArchitecture />}
         </section>
-        <aside className="architecture-sidebar"><VersionList architectures={architectures} selectedId={architecture?.id} onSelect={(id) => navigate(`/projects/${project.id}/architecture/${id}`)} /><DiagramPanel diagrams={diagrams} selected={selectedDiagram} onSelect={(diagram) => void openDiagram(diagram)} /></aside>
+        <aside className="architecture-sidebar"><VersionList architectures={architectures} selectedId={architecture?.id} onSelect={(id) => navigate(`/projects/${project.id}/architecture/${id}`)} /><DiagramPanel diagrams={diagrams} selected={selectedDiagram} canGenerate={Boolean(canGenerate && architecture)} onSelect={(diagram) => void openDiagram(diagram)} onGenerate={generateDiagram} /></aside>
       </div>
     </main>
   </Shell>;
 }
 
-function ArchitectureSummary({ architecture }: { architecture: ArchitectureRecord }) {
+function ArchitectureSummary({ architecture, canReview, onReview }: { architecture: ArchitectureRecord; canReview: boolean; onReview: (status: ArchitectureRecord['status']) => void }) {
   const spec = specificationOf(architecture);
   const dependencies = spec.components?.reduce((total, component) => total + (component.dependencies?.length || 0), 0) || 0;
   const linked = spec.requirement_traceability?.length || 0;
   const stats = [{ label: 'Status', value: architecture.status }, { label: 'Version', value: `v${architecture.version}` }, { label: 'Components', value: String(spec.components?.length || architecture.components?.length || 0) }, { label: 'Dependencies', value: String(dependencies) }, { label: 'Linked requirements', value: String(linked) }, { label: 'Created', value: formatDate(architecture.created_at) }];
-  return <section className="architecture-summary"><div className="architecture-summary-title"><div><div className="eyebrow"><Layers3 size={14} /> Saved architecture</div><h2>{architecture.name}</h2><p>{architecture.description || 'No architecture summary available.'}</p></div><span className={`architecture-status status-${architecture.status}`}>{architecture.status.replace('_', ' ')}</span></div><div className="architecture-stats">{stats.map((stat) => <div key={stat.label}><span>{stat.label}</span><strong>{stat.value}</strong></div>)}</div></section>;
+  return <section className="architecture-summary"><div className="architecture-summary-title"><div><div className="eyebrow"><Layers3 size={14} /> Saved architecture</div><h2>{architecture.name}</h2><p>{architecture.description || 'No architecture summary available.'}</p></div><div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', justifyContent: 'flex-end' }}><span className={`architecture-status status-${architecture.status}`}>{architecture.status.replace('_', ' ')}</span>{canReview && architecture.status !== 'approved' && <button className="approve-button" style={{ padding: '5px 9px' }} onClick={() => onReview('approved')}>Approve</button>}{canReview && architecture.status !== 'rejected' && <button className="reject-button" style={{ padding: '5px 9px' }} onClick={() => onReview('rejected')}>Reject</button>}</div></div><div className="architecture-stats">{stats.map((stat) => <div key={stat.label}><span>{stat.label}</span><strong>{stat.value}</strong></div>)}</div></section>;
 }
 
 function ArchitectureTab({ architecture, tab, requirements }: { architecture: ArchitectureRecord; tab: Tab; requirements: Requirement[] }) {
@@ -133,7 +169,16 @@ function DecisionSection({ spec }: { spec: ArchitectureSpecification }) { const 
 function StatementList({ title, items, empty }: { title: string; items: ArchitectureStatement[]; empty: string }) { return <section className="architecture-tab-section"><div className="detail-section-heading"><div><h2>{title}</h2><p>{items.length} recorded</p></div></div>{items.length ? <div className="statement-list">{items.map((item, index) => <article key={`${item.statement}-${index}`}><span className={`statement-classification classification-${item.classification}`}>{item.classification.replace(/_/g, ' ')}</span><p>{item.statement}</p></article>)}</div> : <EmptySection label={empty} />}</section>; }
 function RequirementList({ spec, requirements }: { spec: ArchitectureSpecification; requirements: Requirement[] }) { const linked = new Map((spec.requirement_traceability || []).map((item) => [item.requirement_id, item])); const items = requirements.filter((item) => linked.has(item.id)); return <section className="architecture-tab-section"><div className="detail-section-heading"><div><h2>Linked requirements</h2><p>{items.length} of {requirements.length} project requirements are traceable in this architecture.</p></div></div>{items.length ? <div className="linked-requirements">{items.map((item) => <article key={item.id}><div><span className="architecture-code">{item.requirement_code}</span><strong>{item.title}</strong><p>{item.description}</p></div><span className="review-status review-approved">approved</span><small>{linked.get(item.id)?.rationale}</small></article>)}</div> : <EmptySection label="No linked requirements were recorded." />}</section>; }
 function VersionList({ architectures, selectedId, onSelect }: { architectures: ArchitectureRecord[]; selectedId?: string; onSelect: (id: string) => void }) { return <section className="panel architecture-side-panel"><div className="panel-heading"><div><h2>Architecture versions</h2><p>Saved design drafts and reviews</p></div><Clock3 size={17} /></div>{architectures.length ? <div className="architecture-version-list">{architectures.map((item) => <button key={item.id} className={item.id === selectedId ? 'selected' : ''} onClick={() => onSelect(item.id)}><span className="version-number">v{item.version}</span><span><strong>{item.name}</strong><small>{item.status.replace('_', ' ')} · {formatDate(item.created_at)}</small></span><ChevronRight size={15} /></button>)}</div> : <div className="sidebar-empty">No architecture versions yet.</div>}</section>; }
-function DiagramPanel({ diagrams, selected, onSelect }: { diagrams: Diagram[]; selected: Diagram | null; onSelect: (diagram: Diagram | null) => void }) { return <section className="panel architecture-side-panel"><div className="panel-heading"><div><h2>UML diagrams</h2><p>Structured diagram records</p></div><Link2 size={17} /></div>{selected ? <DiagramDetail diagram={selected} onBack={() => onSelect(null)} /> : diagrams.length ? <div className="diagram-list">{diagrams.map((diagram) => <button key={diagram.id} onClick={() => onSelect(diagram)}><span className="diagram-icon"><GitBranch size={15} /></span><span><strong>{diagram.name}</strong><small>{diagram.diagram_type.replace('_', ' ')} · {diagram.status}</small></span><ChevronRight size={14} /></button>)}</div> : <div className="sidebar-empty">No UML diagrams are available for this project.</div>}</section>; }
+function DiagramPanel({ diagrams, selected, canGenerate, onSelect, onGenerate }: { diagrams: Diagram[]; selected: Diagram | null; canGenerate: boolean; onSelect: (diagram: Diagram | null) => void; onGenerate: (type: 'use_case' | 'class' | 'sequence' | 'activity' | 'component' | 'deployment', title: string) => Promise<void> }) {
+  const [type, setType] = useState<'use_case' | 'class' | 'sequence' | 'activity' | 'component' | 'deployment'>('component');
+  const [title, setTitle] = useState('');
+  const [busy, setBusy] = useState(false);
+  async function handleGenerate() {
+    setBusy(true);
+    try { await onGenerate(type, title); setTitle(''); } finally { setBusy(false); }
+  }
+  return <section className="panel architecture-side-panel"><div className="panel-heading"><div><h2>UML diagrams</h2><p>Structured diagram records</p></div><Link2 size={17} /></div>{canGenerate && !selected && <div style={{ display: 'grid', gap: 6, marginBottom: 12 }}><select value={type} onChange={(e) => setType(e.target.value as typeof type)} style={{ width: '100%', border: '1px solid #243654', borderRadius: 6, background: '#091525', color: '#ecf2ff', padding: '7px 8px', fontSize: 10 }}><option value="component">Component diagram</option><option value="use_case">Use case diagram</option><option value="class">Class diagram</option><option value="sequence">Sequence diagram</option><option value="activity">Activity diagram</option><option value="deployment">Deployment diagram</option></select><input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Diagram title (optional)" style={{ width: '100%', border: '1px solid #243654', borderRadius: 6, background: '#091525', color: '#ecf2ff', padding: '7px 8px', fontSize: 10 }} /><button className="primary-button compact" style={{ height: 32, fontSize: 10, justifyContent: 'center' }} disabled={busy} onClick={() => void handleGenerate()}><Sparkles size={13} /> {busy ? 'Generating...' : 'Generate UML'}</button></div>}{selected ? <DiagramDetail diagram={selected} onBack={() => onSelect(null)} /> : diagrams.length ? <div className="diagram-list">{diagrams.map((diagram) => <button key={diagram.id} onClick={() => onSelect(diagram)}><span className="diagram-icon"><GitBranch size={15} /></span><span><strong>{diagram.name}</strong><small>{diagram.diagram_type.replace('_', ' ')} · {diagram.status}</small></span><ChevronRight size={14} /></button>)}</div> : <div className="sidebar-empty">No UML diagrams are available for this project.</div>}</section>;
+}
 function DiagramDetail({ diagram, onBack }: { diagram: Diagram; onBack: () => void }) { return <div className="diagram-detail"><button className="back-link" onClick={onBack}>← Back to diagrams</button><span className="architecture-code">{diagram.diagram_type.replace('_', ' ')}</span><h3>{diagram.name}</h3><p>{diagram.description || 'No description recorded.'}</p><div className="diagram-meta"><span>Status</span><strong>{diagram.status}</strong><span>Version</span><strong>v{diagram.version}</strong></div><pre>{diagram.mermaid_source || JSON.stringify(diagram.specification || {}, null, 2)}</pre><Link className="primary-button compact uml-open-link" to={`/projects/${diagram.project_id}/diagrams/${diagram.id}`}>Open interactive editor <span>→</span></Link></div>; }
 function EmptyArchitecture() { return <section className="empty-state architecture-empty"><Layers3 size={25} /><h2>No architecture selected</h2><p>Generate an architecture after requirements have been approved, or select a saved version.</p></section>; }
 function EmptySection({ label }: { label: string }) { return <div className="empty-state compact-empty"><Boxes size={21} /><p>{label}</p></div>; }

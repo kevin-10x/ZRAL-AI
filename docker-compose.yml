@@ -1,52 +1,24 @@
 services:
-  db:
-    image: postgres:16-alpine
-    environment:
-      POSTGRES_DB: "${POSTGRES_DB:-zral_ai}"
-      POSTGRES_USER: "${POSTGRES_USER:-zral_user}"
-      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD before starting Compose}"
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-
-  api:
-    build:
-      context: .
-      dockerfile: Dockerfile
-      target: backend
-    environment:
-      APP_ENV: "${APP_ENV:-development}"
-      DATABASE_URL: "${DATABASE_URL:?Set DATABASE_URL using the Compose db host}"
-      SECRET_KEY: "${SECRET_KEY:?Set SECRET_KEY before starting Compose}"
-      BACKEND_CORS_ORIGINS: "${BACKEND_CORS_ORIGINS:-http://localhost:5173}"
-      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
-    ports:
-      - "${API_HOST_PORT:-8000}:8000"
-    depends_on:
-      db:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=2)"]
-      interval: 10s
-      timeout: 3s
-      retries: 5
-
   web:
     build:
       context: .
       dockerfile: Dockerfile
-      target: frontend
       args:
-        VITE_API_BASE_URL: "${VITE_API_BASE_URL:-http://localhost:8000/api/v1}"
+        VITE_API_BASE_URL: "${VITE_API_BASE_URL:-/api/v1}"
+    environment:
+      NODE_ENV: production
+      APP_ENV: "${APP_ENV:-production}"
+      PORT: "3000"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      GEMINI_MODEL: "${GEMINI_MODEL:-gemini-helium}"
+      SECRET_KEY: "${SECRET_KEY:-}"
+      ACCESS_TOKEN_EXPIRE_MINUTES: "${ACCESS_TOKEN_EXPIRE_MINUTES:-30}"
     ports:
-      - "${WEB_HOST_PORT:-5173}:4173"
-    depends_on:
-      api:
-        condition: service_healthy
-
-volumes:
-  postgres_data:
+      - "${WEB_HOST_PORT:-3000}:3000"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/v1/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

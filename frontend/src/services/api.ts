@@ -1,7 +1,23 @@
 import { ApiError } from './apiError';
 export { ApiError } from './apiError';
 
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api/v1';
+function resolveApiBaseUrl(): string {
+  const configured = (import.meta.env.VITE_API_BASE_URL ?? '').trim();
+  if (!configured) return '/api/v1';
+  if (typeof window !== 'undefined' && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(configured)) {
+    try {
+      const targetOrigin = new URL(configured).origin;
+      if (targetOrigin !== window.location.origin) {
+        return '/api/v1';
+      }
+    } catch {
+      return '/api/v1';
+    }
+  }
+  return configured.replace(/\/+$/, '');
+}
+
+const API_BASE_URL = resolveApiBaseUrl();
 export type User = { id: string; full_name: string; email: string; is_active: boolean; created_at: string };
 export type Workspace = { id: string; name: string; description: string | null; workspace_type: 'personal' | 'team'; created_at: string; updated_at: string };
 export type TokenResponse = { access_token: string; token_type: string; expires_in: number };
@@ -197,5 +213,53 @@ export const api = {
   deleteUserFlow: (flowId: string) => request<void>(`/flows/${flowId}`, { method: 'DELETE' }),
   reviewUserFlow: (flowId: string, payload: { status: 'draft' | 'under_review' | 'approved' | 'rejected'; review_comments?: string | null }) => request<UserFlow>(`/flows/${flowId}/review`, { method: 'POST', body: payload }),
   userFlowVersions: (flowId: string, signal?: AbortSignal) => request<UserFlowVersion[]>(`/flows/${flowId}/versions`, { signal }),
+  reviewArchitecture: (architectureId: string, payload: { status: ArchitectureRecord['status']; review_comments?: string | null }) => request<ArchitectureRecord>(`/architectures/${architectureId}`, { method: 'PATCH', body: payload }),
+  createDiagram: (projectId: string, payload: { architecture_id?: string | null; name: string; diagram_type: DiagramType; description?: string | null; specification: Record<string, unknown> }) => request<Diagram>(`/projects/${projectId}/diagrams`, { method: 'POST', body: payload }),
+  exportProject: (projectId: string) => request<Record<string, unknown>>(`/projects/${projectId}/export`),
+  aiStatus: () => request<{ provider: string; configured: boolean; model: string }>('/ai/status'),
   validateUserFlow: (flowId: string, specification?: UserFlowSpecification) => request<FlowValidationResult>(`/flows/${flowId}/validate`, { method: 'POST', body: specification ? { specification } : {} }),
+  services: () => request<ServiceItem[]>('/services'),
+  createInquiry: (payload: { service_code: string; full_name: string; email: string; company?: string; budget?: string; timeline?: string; message: string }) => request<ServiceInquiry>('/inquiries', { method: 'POST', body: payload }),
+  inquiries: () => request<ServiceInquiry[]>('/inquiries'),
+  updateInquiry: (inquiryId: string, status: ServiceInquiry['status']) => request<ServiceInquiry>(`/inquiries/${inquiryId}`, { method: 'PATCH', body: { status } }),
+  deleteInquiry: (inquiryId: string) => request<void>(`/inquiries/${inquiryId}`, { method: 'DELETE' }),
+  convertInquiry: (inquiryId: string) => request<{ inquiry: ServiceInquiry; project: Project }>(`/inquiries/${inquiryId}/convert`, { method: 'POST', body: {} }),
+  formalModels: (projectId: string) => request<FormalModel[]>(`/projects/${projectId}/formal-models`),
+  createFormalModel: (projectId: string, payload: { name: string; description?: string; specification: StateMachineSpec }) => request<FormalModel>(`/projects/${projectId}/formal-models`, { method: 'POST', body: payload }),
+  seedFormalModel: (projectId: string) => request<FormalModel>(`/projects/${projectId}/formal-models/seed`, { method: 'POST', body: {} }),
+  checkFormalModel: (modelId: string, specification?: StateMachineSpec) => request<FormalModel>(`/formal-models/${modelId}/check`, { method: 'POST', body: specification ? { specification } : {} }),
+  deleteFormalModel: (modelId: string) => request<void>(`/formal-models/${modelId}`, { method: 'DELETE' }),
+  databaseSchema: (projectId: string) => request<DatabaseSchemaResponse>(`/projects/${projectId}/database-schema`),
+  saveDatabaseSchema: (projectId: string, tables: DbTable[]) => request<DatabaseSchemaResponse>(`/projects/${projectId}/database-schema`, { method: 'PUT', body: { tables } }),
+  seedDatabaseSchema: (projectId: string) => request<DatabaseSchemaResponse>(`/projects/${projectId}/database-schema/seed`, { method: 'POST', body: {} }),
+  apiSpec: (projectId: string) => request<ApiSpecResponse>(`/projects/${projectId}/api-spec`),
+  saveApiSpec: (projectId: string, endpoints: ApiEndpoint[]) => request<ApiSpecResponse>(`/projects/${projectId}/api-spec`, { method: 'PUT', body: { endpoints } }),
+  seedApiSpec: (projectId: string) => request<ApiSpecResponse>(`/projects/${projectId}/api-spec/seed`, { method: 'POST', body: {} }),
+  testCases: (projectId: string) => request<TestCasesResponse>(`/projects/${projectId}/test-cases`),
+  createTestCase: (projectId: string, payload: Partial<TestCaseRecord> & { title: string }) => request<TestCaseRecord>(`/projects/${projectId}/test-cases`, { method: 'POST', body: payload }),
+  updateTestCase: (testCaseId: string, payload: Partial<Pick<TestCaseRecord, 'status' | 'title' | 'expected_result'>>) => request<TestCaseRecord>(`/test-cases/${testCaseId}`, { method: 'PATCH', body: payload }),
+  deleteTestCase: (testCaseId: string) => request<void>(`/test-cases/${testCaseId}`, { method: 'DELETE' }),
+  generateTestCases: (projectId: string) => request<TestCasesResponse & { created: TestCaseRecord[] }>(`/projects/${projectId}/test-cases/generate`, { method: 'POST', body: {} }),
+  security: (projectId: string) => request<SecurityResponse>(`/projects/${projectId}/security`),
+  scanSecurity: (projectId: string) => request<SecurityResponse>(`/projects/${projectId}/security/scan`, { method: 'POST', body: {} }),
+  createSecurityFinding: (projectId: string, payload: { title: string; category: SecurityFinding['category']; severity: SecurityFinding['severity']; recommendation?: string; evidence?: string }) => request<SecurityFinding>(`/projects/${projectId}/security/findings`, { method: 'POST', body: payload }),
+  updateSecurityFinding: (findingId: string, status: SecurityFinding['status']) => request<SecurityFinding>(`/security/findings/${findingId}`, { method: 'PATCH', body: { status } }),
+  deleteSecurityFinding: (findingId: string) => request<void>(`/security/findings/${findingId}`, { method: 'DELETE' }),
 };
+
+export type ServiceItem = { code: string; slug: string; title: string; description: string; cta: string; deliverables: string[] };
+export type ServiceInquiry = { id: string; user_id: string | null; service_code: string; service_title: string; full_name: string; email: string; company: string | null; budget: string | null; timeline: string | null; message: string; status: 'new' | 'in_review' | 'scheduled' | 'closed'; project_id: string | null; created_at: string; updated_at: string };
+export type StateTransition = { from: string; event: string; to: string; guard?: string | null };
+export type StateMachineSpec = { states: string[]; initial_state: string; terminal_states: string[]; forbidden_states: string[]; transitions: StateTransition[] };
+export type ModelCheckResult = { status: 'passed' | 'failed' | 'warning'; reachable_states: string[]; unreachable_states: string[]; deadlock_states: string[]; violations: { type: string; state: string; message: string; trace: string[] }[]; warnings: string[]; checked_at: string };
+export type FormalModel = { id: string; project_id: string; name: string; description: string | null; specification: StateMachineSpec; last_check: ModelCheckResult | null; created_at: string; updated_at: string };
+export type DbColumn = { name: string; data_type: string; primary_key: boolean; nullable: boolean; unique: boolean; default_value?: string | null; references?: string | null };
+export type DbTable = { name: string; description?: string | null; columns: DbColumn[] };
+export type DatabaseSchemaResponse = { project_id: string; tables: DbTable[]; updated_at: string; analysis: { status: 'valid' | 'warning' | 'invalid'; errors: string[]; warnings: string[]; sql_ddl: string; mermaid_erd: string } };
+export type ApiEndpoint = { id: string; method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'; path: string; summary: string; tag: string; auth_required: boolean; request_body_hint?: string | null; response_codes: number[]; linked_requirement_codes: string[] };
+export type ApiSpecResponse = { project_id: string; endpoints: ApiEndpoint[]; updated_at: string; analysis: { status: 'valid' | 'warning' | 'invalid'; errors: string[]; warnings: string[]; openapi: Record<string, unknown> } };
+export type TestCaseRecord = { id: string; project_id: string; code: string; title: string; level: 'unit' | 'integration' | 'e2e' | 'performance'; priority: 'critical' | 'high' | 'medium' | 'low'; preconditions: string; steps: string[]; expected_result: string; status: 'draft' | 'passed' | 'failed' | 'blocked'; linked_requirement_codes: string[]; created_at: string; updated_at: string };
+export type TestCasesResponse = { cases: TestCaseRecord[]; coverage: { total_cases: number; passed: number; failed: number; blocked: number; draft: number; pass_rate: number; total_requirements: number; covered_requirements: number; requirement_coverage_pct: number; uncovered_requirement_codes: string[] } };
+export type SecurityFinding = { id: string; project_id: string; title: string; category: 'authentication' | 'authorization' | 'data_protection' | 'input_validation' | 'transport' | 'operations'; severity: 'critical' | 'high' | 'medium' | 'low'; recommendation: string; evidence: string; source: 'automated' | 'manual'; status: 'open' | 'mitigated' | 'accepted'; created_at: string; updated_at: string };
+export type SecurityResponse = { findings: SecurityFinding[]; summary: { total: number; open: number; mitigated: number; critical: number; high: number } };
+

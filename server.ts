@@ -5,6 +5,34 @@ import { fileURLToPath } from 'node:url';
 import bcrypt from 'bcryptjs';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
+import {
+  GeminiConfigError,
+  GeminiUpstreamError,
+  generateArchitectureWithGemini,
+  generateDiagramWithGemini,
+  generateRequirementsWithGemini,
+  generateUIUXWithGemini,
+  getGeminiModel,
+  isGeminiConfigured,
+  renderMermaidFromSpec,
+} from './server/gemini.ts';
+import {
+  SERVICES_CATALOG,
+  analyzeApiEndpoints,
+  analyzeDatabaseTables,
+  computeTestCoverage,
+  runBfsModelCheck,
+  runSecurityScan,
+} from './server/engineering.ts';
+import type {
+  ApiEndpoint,
+  DbTable,
+  ModelCheckResult,
+  SecurityFindingInput,
+  StateMachineSpec,
+  StateTransition,
+  TestCaseItem,
+} from './server/engineering.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 3000;
@@ -361,6 +389,72 @@ const store = {
   designSystemVersions: new Map<string, DesignSystemVersionRecord[]>(),
   flows: new Map<string, UserFlowRecord>(),
   flowVersions: new Map<string, UserFlowVersionRecord[]>(),
+  inquiries: new Map<string, ServiceInquiryRecord>(),
+  formalModels: new Map<string, FormalModelRecord>(),
+  dbSchemas: new Map<string, DatabaseSchemaRecord>(),
+  apiSpecs: new Map<string, ApiSpecRecord>(),
+  testCases: new Map<string, TestCaseRecord>(),
+  securityFindings: new Map<string, SecurityFindingRecord>(),
+};
+
+type InquiryStatus = 'new' | 'in_review' | 'scheduled' | 'closed';
+type ServiceInquiryRecord = {
+  id: string;
+  user_id: string | null;
+  service_code: string;
+  service_title: string;
+  full_name: string;
+  email: string;
+  company: string | null;
+  budget: string | null;
+  timeline: string | null;
+  message: string;
+  status: InquiryStatus;
+  project_id: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+type FormalModelRecord = {
+  id: string;
+  project_id: string;
+  name: string;
+  description: string | null;
+  specification: StateMachineSpec;
+  last_check: ModelCheckResult | null;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+};
+
+type DatabaseSchemaRecord = {
+  project_id: string;
+  tables: DbTable[];
+  updated_by: string;
+  updated_at: string;
+};
+
+type ApiSpecRecord = {
+  project_id: string;
+  endpoints: ApiEndpoint[];
+  updated_by: string;
+  updated_at: string;
+};
+
+type TestCaseRecord = TestCaseItem & {
+  project_id: string;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+};
+
+type SecurityFindingRecord = SecurityFindingInput & {
+  id: string;
+  project_id: string;
+  status: 'open' | 'mitigated' | 'accepted';
+  created_by: string;
+  created_at: string;
+  updated_at: string;
 };
 
 const EDIT_ROLES = new Set<WorkspaceRole>(['owner', 'admin', 'editor']);
@@ -2204,40 +2298,1423 @@ api.post('/flows/:flowId/validate', requireAuth, (req: AuthedRequest, res) => {
   res.json(validateFlowSpec(flow.project_id, candidate));
 });
 
-// AI generation endpoints (server-side only; fail cleanly with 503 when OPENAI_API_KEY is unset)
-function ensureAiConfigured(req: AuthedRequest, res: Response, roleError: string): boolean {
+// Full project specification export
+api.get('/projects/:projectId/export', requireAuth, (req: AuthedRequest, res) => {
+  const access = getProjectAccess(param(req, 'projectId'), req.currentUser!.id);
+  if (!access) {
+    res.status(404).json({ detail: 'Project not found' });
+    return;
+  }
+  const flows = [...store.flows.values()].filter((f) => f.project_id === access.project.id);
+  const reports = [...store.consistencyReports.values()].filter((r) => r.project_id === access.project.id);
+  const formal_models = [...store.formalModels.values()].filter((m) => m.project_id === access.project.id);
+  const database_schema = store.dbSchemas.get(access.project.id) ?? null;
+  const api_spec = store.apiSpecs.get(access.project.id) ?? null;
+  const test_cases = [...store.testCases.values()].filter((t) => t.project_id === access.project.id);
+  const security_findings = [...store.securityFindings.values()].filter((s) => s.project_id === access.project.id);
+  res.json({
+    exported_at: nowIso(),
+    ...buildProjectSnapshot(access.project),
+    user_flows: clone(flows),
+    consistency_reports: clone(reports),
+    formal_models: clone(formal_models),
+    database_schema: database_schema ? clone(database_schema) : null,
+    api_spec: api_spec ? clone(api_spec) : null,
+    test_cases: clone(test_cases),
+    security_findings: clone(security_findings),
+  });
+});
+
+// Services 01-06 catalog & Inquiries
+api.get('/services', (_req, res) => {
+  res.json(SERVICES_CATALOG);
+});
+
+api.post('/inquiries', (req, res) => {
+  const service_code = str(req.body?.service_code).trim();
+  const service = SERVICES_CATALOG.find((item) => item.code === service_code || item.slug === service_code);
+  const full_name = str(req.body?.full_name).trim().slice(0, 120);
+  const email = str(req.body?.email).trim().toLowerCase().slice(0, 200);
+  const company = str(req.body?.company).trim().slice(0, 150) || null;
+  const budget = str(req.body?.budget).trim().slice(0, 80) || null;
+  const timeline = str(req.body?.timeline).trim().slice(0, 80) || null;
+  const message = str(req.body?.message).trim().slice(0, 4000);
+
+  if (!service) {
+    res.status(422).json({ detail: 'Please select a valid service (01–06).' });
+    return;
+  }
+  if (!full_name || !email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    res.status(422).json({ detail: 'Full name and a valid email address are required.' });
+    return;
+  }
+  if (message.length < 10) {
+    res.status(422).json({ detail: 'Please describe your inquiry in at least 10 characters.' });
+    return;
+  }
+
+  let linkedUserId: string | null = null;
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const candidate = verifyAccessToken(authHeader.slice(7).trim());
+    if (candidate && store.users.has(candidate)) linkedUserId = candidate;
+  }
+
+  const now = nowIso();
+  const inquiry: ServiceInquiryRecord = {
+    id: uuid(),
+    user_id: linkedUserId,
+    service_code: service.code,
+    service_title: service.title,
+    full_name,
+    email,
+    company,
+    budget,
+    timeline,
+    message,
+    status: 'new',
+    project_id: null,
+    created_at: now,
+    updated_at: now,
+  };
+  store.inquiries.set(inquiry.id, inquiry);
+  res.status(201).json(inquiry);
+});
+
+api.get('/inquiries', requireAuth, (req: AuthedRequest, res) => {
+  const user = req.currentUser!;
+  const items = [...store.inquiries.values()]
+    .filter((item) => item.user_id === user.id || item.email === user.email.toLowerCase())
+    .sort((a, b) => b.created_at.localeCompare(a.created_at));
+  res.json(items);
+});
+
+api.patch('/inquiries/:inquiryId', requireAuth, (req: AuthedRequest, res) => {
+  const user = req.currentUser!;
+  const inquiry = store.inquiries.get(param(req, 'inquiryId'));
+  if (!inquiry || (inquiry.user_id !== user.id && inquiry.email !== user.email.toLowerCase())) {
+    res.status(404).json({ detail: 'Inquiry not found' });
+    return;
+  }
+  const nextStatus = str(req.body?.status) as InquiryStatus;
+  if (!['new', 'in_review', 'scheduled', 'closed'].includes(nextStatus)) {
+    res.status(422).json({ detail: 'Invalid inquiry status' });
+    return;
+  }
+  inquiry.status = nextStatus;
+  inquiry.updated_at = nowIso();
+  res.json(inquiry);
+});
+
+api.delete('/inquiries/:inquiryId', requireAuth, (req: AuthedRequest, res) => {
+  const user = req.currentUser!;
+  const inquiry = store.inquiries.get(param(req, 'inquiryId'));
+  if (!inquiry || (inquiry.user_id !== user.id && inquiry.email !== user.email.toLowerCase())) {
+    res.status(404).json({ detail: 'Inquiry not found' });
+    return;
+  }
+  store.inquiries.delete(inquiry.id);
+  res.status(204).send();
+});
+
+api.post('/inquiries/:inquiryId/convert', requireAuth, (req: AuthedRequest, res) => {
+  const user = req.currentUser!;
+  const inquiry = store.inquiries.get(param(req, 'inquiryId'));
+  if (!inquiry || (inquiry.user_id !== user.id && inquiry.email !== user.email.toLowerCase())) {
+    res.status(404).json({ detail: 'Inquiry not found' });
+    return;
+  }
+  if (inquiry.project_id && store.projects.has(inquiry.project_id)) {
+    res.json({ inquiry, project: store.projects.get(inquiry.project_id) });
+    return;
+  }
+  const memberships = [...store.members.values()].filter((m) => m.user_id === user.id && EDIT_ROLES.has(m.role));
+  const requestedWorkspaceId = str(req.body?.workspace_id).trim();
+  const membership = requestedWorkspaceId
+    ? memberships.find((m) => m.workspace_id === requestedWorkspaceId)
+    : memberships[0];
+  if (!membership) {
+    res.status(403).json({ detail: 'No editable workspace available to create a project.' });
+    return;
+  }
+  const now = nowIso();
+  const project: ProjectRecord = {
+    id: uuid(),
+    workspace_id: membership.workspace_id,
+    created_by: user.id,
+    name: `${inquiry.service_title}: ${inquiry.company || inquiry.full_name}`.slice(0, 150),
+    description: inquiry.message,
+    project_type: inquiry.service_title,
+    status: 'draft',
+    created_at: now,
+    updated_at: now,
+  };
+  store.projects.set(project.id, project);
+  inquiry.project_id = project.id;
+  inquiry.status = 'scheduled';
+  inquiry.updated_at = now;
+  res.status(201).json({ inquiry, project: { ...project, workspace_role: membership.role } });
+});
+
+// 1. Formal Methods Studio (BFS Model Checker)
+api.get('/projects/:projectId/formal-models', requireAuth, (req: AuthedRequest, res) => {
+  const access = getProjectAccess(param(req, 'projectId'), req.currentUser!.id);
+  if (!access) {
+    res.status(404).json({ detail: 'Project not found' });
+    return;
+  }
+  const items = [...store.formalModels.values()]
+    .filter((m) => m.project_id === access.project.id)
+    .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+  res.json(items);
+});
+
+api.post('/projects/:projectId/formal-models', requireAuth, (req: AuthedRequest, res) => {
+  const access = getProjectAccess(param(req, 'projectId'), req.currentUser!.id);
+  if (!access) {
+    res.status(404).json({ detail: 'Project not found' });
+    return;
+  }
+  if (!EDIT_ROLES.has(access.member.role)) {
+    res.status(403).json({ detail: 'Insufficient permissions' });
+    return;
+  }
+  const name = str(req.body?.name).trim().slice(0, 150);
+  if (!name) {
+    res.status(422).json({ detail: 'Model name is required' });
+    return;
+  }
+  const rawSpec = isObj(req.body?.specification) ? req.body.specification : {};
+  const spec: StateMachineSpec = {
+    states: strArr(rawSpec.states),
+    initial_state: str(rawSpec.initial_state).trim(),
+    terminal_states: strArr(rawSpec.terminal_states),
+    forbidden_states: strArr(rawSpec.forbidden_states),
+    transitions: Array.isArray(rawSpec.transitions)
+      ? rawSpec.transitions
+          .filter((t: unknown): t is Record<string, unknown> => isObj(t))
+          .map((t: Record<string, unknown>) => ({
+            from: str(t.from).trim(),
+            event: str(t.event).trim(),
+            to: str(t.to).trim(),
+            guard: str(t.guard).trim() || null,
+          }))
+          .filter((t: StateTransition) => Boolean(t.from && t.event && t.to))
+      : [],
+  };
+  const now = nowIso();
+  const model: FormalModelRecord = {
+    id: uuid(),
+    project_id: access.project.id,
+    name,
+    description: str(req.body?.description).trim() || null,
+    specification: spec,
+    last_check: runBfsModelCheck(spec),
+    created_by: req.currentUser!.id,
+    created_at: now,
+    updated_at: now,
+  };
+  store.formalModels.set(model.id, model);
+  res.status(201).json(model);
+});
+
+api.post('/formal-models/:modelId/check', requireAuth, (req: AuthedRequest, res) => {
+  const model = store.formalModels.get(param(req, 'modelId'));
+  if (!model) {
+    res.status(404).json({ detail: 'Formal model not found' });
+    return;
+  }
+  const access = getProjectAccess(model.project_id, req.currentUser!.id);
+  if (!access) {
+    res.status(404).json({ detail: 'Project not found' });
+    return;
+  }
+  if (isObj(req.body?.specification) && EDIT_ROLES.has(access.member.role)) {
+    const rawSpec = req.body.specification;
+    model.specification = {
+      states: strArr(rawSpec.states),
+      initial_state: str(rawSpec.initial_state).trim(),
+      terminal_states: strArr(rawSpec.terminal_states),
+      forbidden_states: strArr(rawSpec.forbidden_states),
+      transitions: Array.isArray(rawSpec.transitions)
+        ? rawSpec.transitions
+            .filter((t: unknown): t is Record<string, unknown> => isObj(t))
+            .map((t: Record<string, unknown>) => ({
+              from: str(t.from).trim(),
+              event: str(t.event).trim(),
+              to: str(t.to).trim(),
+              guard: str(t.guard).trim() || null,
+            }))
+            .filter((t: StateTransition) => Boolean(t.from && t.event && t.to))
+        : [],
+    };
+  }
+  model.last_check = runBfsModelCheck(model.specification);
+  model.updated_at = nowIso();
+  res.json(model);
+});
+
+api.delete('/formal-models/:modelId', requireAuth, (req: AuthedRequest, res) => {
+  const model = store.formalModels.get(param(req, 'modelId'));
+  if (!model) {
+    res.status(404).json({ detail: 'Formal model not found' });
+    return;
+  }
+  const access = getProjectAccess(model.project_id, req.currentUser!.id);
+  if (!access || !EDIT_ROLES.has(access.member.role)) {
+    res.status(403).json({ detail: 'Insufficient permissions' });
+    return;
+  }
+  store.formalModels.delete(model.id);
+  res.status(204).send();
+});
+
+api.post('/projects/:projectId/formal-models/seed', requireAuth, (req: AuthedRequest, res) => {
+  const access = getProjectAccess(param(req, 'projectId'), req.currentUser!.id);
+  if (!access) {
+    res.status(404).json({ detail: 'Project not found' });
+    return;
+  }
+  if (!EDIT_ROLES.has(access.member.role)) {
+    res.status(403).json({ detail: 'Insufficient permissions' });
+    return;
+  }
+  const firstFlow = [...store.flows.values()].find((f) => f.project_id === access.project.id);
+  let spec: StateMachineSpec;
+  let name: string;
+  if (firstFlow && firstFlow.specification.nodes.length >= 2) {
+    const labelById = new Map<string, string>();
+    for (const node of firstFlow.specification.nodes) {
+      labelById.set(node.id, node.label.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || node.id);
+    }
+    const states = [...new Set([...labelById.values()])];
+    const startNode = firstFlow.specification.nodes.find((n) => n.type === 'start') ?? firstFlow.specification.nodes[0];
+    const endNodes = firstFlow.specification.nodes.filter((n) => n.type === 'end');
+    spec = {
+      states,
+      initial_state: labelById.get(startNode.id) || states[0],
+      terminal_states: endNodes.map((n) => labelById.get(n.id)!).filter(Boolean),
+      forbidden_states: [],
+      transitions: firstFlow.specification.edges
+        .map((e) => ({
+          from: labelById.get(e.source_node_id) || '',
+          event: e.label || 'proceed',
+          to: labelById.get(e.target_node_id) || '',
+          guard: e.condition || null,
+        }))
+        .filter((t) => t.from && t.to),
+    };
+    name = `${firstFlow.name} State Machine`;
+  } else {
+    spec = {
+      states: ['draft', 'submitted', 'under_review', 'approved', 'rejected', 'error_state'],
+      initial_state: 'draft',
+      terminal_states: ['approved', 'rejected'],
+      forbidden_states: ['error_state'],
+      transitions: [
+        { from: 'draft', event: 'submit', to: 'submitted' },
+        { from: 'submitted', event: 'assign_reviewer', to: 'under_review' },
+        { from: 'under_review', event: 'approve', to: 'approved' },
+        { from: 'under_review', event: 'reject', to: 'rejected' },
+        { from: 'rejected', event: 'revise', to: 'draft' },
+      ],
+    };
+    name = `${access.project.name} Lifecycle`;
+  }
+  const now = nowIso();
+  const model: FormalModelRecord = {
+    id: uuid(),
+    project_id: access.project.id,
+    name,
+    description: 'Starter state machine generated from project context.',
+    specification: spec,
+    last_check: runBfsModelCheck(spec),
+    created_by: req.currentUser!.id,
+    created_at: now,
+    updated_at: now,
+  };
+  store.formalModels.set(model.id, model);
+  res.status(201).json(model);
+});
+
+// 2. Database Architect Studio
+api.get('/projects/:projectId/database-schema', requireAuth, (req: AuthedRequest, res) => {
+  const access = getProjectAccess(param(req, 'projectId'), req.currentUser!.id);
+  if (!access) {
+    res.status(404).json({ detail: 'Project not found' });
+    return;
+  }
+  const existing = store.dbSchemas.get(access.project.id) ?? {
+    project_id: access.project.id,
+    tables: [],
+    updated_by: req.currentUser!.id,
+    updated_at: nowIso(),
+  };
+  res.json({ ...existing, analysis: analyzeDatabaseTables(existing.tables) });
+});
+
+api.put('/projects/:projectId/database-schema', requireAuth, (req: AuthedRequest, res) => {
+  const access = getProjectAccess(param(req, 'projectId'), req.currentUser!.id);
+  if (!access) {
+    res.status(404).json({ detail: 'Project not found' });
+    return;
+  }
+  if (!EDIT_ROLES.has(access.member.role)) {
+    res.status(403).json({ detail: 'Insufficient permissions' });
+    return;
+  }
+  const rawTables = Array.isArray(req.body?.tables) ? req.body.tables : [];
+  const tables: DbTable[] = rawTables
+    .filter((t: unknown): t is Record<string, unknown> => isObj(t))
+    .map((t: Record<string, unknown>) => ({
+      name: str(t.name).trim().slice(0, 80),
+      description: str(t.description).trim() || null,
+      columns: Array.isArray(t.columns)
+        ? t.columns
+            .filter((c: unknown): c is Record<string, unknown> => isObj(c))
+            .map((c: Record<string, unknown>) => ({
+              name: str(c.name).trim().slice(0, 80),
+              data_type: str(c.data_type).trim().slice(0, 60) || 'TEXT',
+              primary_key: Boolean(c.primary_key),
+              nullable: Boolean(c.nullable),
+              unique: Boolean(c.unique),
+              default_value: str(c.default_value).trim() || null,
+              references: str(c.references).trim() || null,
+            }))
+            .filter((c: { name: string }) => Boolean(c.name))
+        : [],
+    }))
+    .filter((t: DbTable) => Boolean(t.name));
+
+  const record: DatabaseSchemaRecord = {
+    project_id: access.project.id,
+    tables,
+    updated_by: req.currentUser!.id,
+    updated_at: nowIso(),
+  };
+  store.dbSchemas.set(access.project.id, record);
+  res.json({ ...record, analysis: analyzeDatabaseTables(tables) });
+});
+
+api.post('/projects/:projectId/database-schema/seed', requireAuth, (req: AuthedRequest, res) => {
+  const access = getProjectAccess(param(req, 'projectId'), req.currentUser!.id);
+  if (!access) {
+    res.status(404).json({ detail: 'Project not found' });
+    return;
+  }
+  if (!EDIT_ROLES.has(access.member.role)) {
+    res.status(403).json({ detail: 'Insufficient permissions' });
+    return;
+  }
+  const slug = access.project.name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 24) || 'items';
+  const tables: DbTable[] = [
+    {
+      name: 'users',
+      description: 'Authenticated application accounts',
+      columns: [
+        { name: 'id', data_type: 'UUID', primary_key: true, nullable: false, unique: true, default_value: 'gen_random_uuid()' },
+        { name: 'email', data_type: 'VARCHAR(255)', primary_key: false, nullable: false, unique: true },
+        { name: 'password_hash', data_type: 'TEXT', primary_key: false, nullable: false, unique: false },
+        { name: 'full_name', data_type: 'VARCHAR(150)', primary_key: false, nullable: false, unique: false },
+        { name: 'created_at', data_type: 'TIMESTAMPTZ', primary_key: false, nullable: false, unique: false, default_value: 'NOW()' },
+      ],
+    },
+    {
+      name: slug,
+      description: `Primary domain records for ${access.project.name}`,
+      columns: [
+        { name: 'id', data_type: 'UUID', primary_key: true, nullable: false, unique: true, default_value: 'gen_random_uuid()' },
+        { name: 'owner_id', data_type: 'UUID', primary_key: false, nullable: false, unique: false, references: 'users.id' },
+        { name: 'title', data_type: 'VARCHAR(160)', primary_key: false, nullable: false, unique: false },
+        { name: 'status', data_type: 'VARCHAR(32)', primary_key: false, nullable: false, unique: false, default_value: "'active'" },
+        { name: 'updated_at', data_type: 'TIMESTAMPTZ', primary_key: false, nullable: false, unique: false, default_value: 'NOW()' },
+      ],
+    },
+    {
+      name: 'audit_logs',
+      description: 'Immutable event trail for sensitive operations',
+      columns: [
+        { name: 'id', data_type: 'UUID', primary_key: true, nullable: false, unique: true, default_value: 'gen_random_uuid()' },
+        { name: 'actor_id', data_type: 'UUID', primary_key: false, nullable: true, unique: false, references: 'users.id' },
+        { name: 'action', data_type: 'VARCHAR(100)', primary_key: false, nullable: false, unique: false },
+        { name: 'created_at', data_type: 'TIMESTAMPTZ', primary_key: false, nullable: false, unique: false, default_value: 'NOW()' },
+      ],
+    },
+  ];
+  const record: DatabaseSchemaRecord = {
+    project_id: access.project.id,
+    tables,
+    updated_by: req.currentUser!.id,
+    updated_at: nowIso(),
+  };
+  store.dbSchemas.set(access.project.id, record);
+  res.json({ ...record, analysis: analyzeDatabaseTables(tables) });
+});
+
+// 3. API Design Studio
+api.get('/projects/:projectId/api-spec', requireAuth, (req: AuthedRequest, res) => {
+  const access = getProjectAccess(param(req, 'projectId'), req.currentUser!.id);
+  if (!access) {
+    res.status(404).json({ detail: 'Project not found' });
+    return;
+  }
+  const existing = store.apiSpecs.get(access.project.id) ?? {
+    project_id: access.project.id,
+    endpoints: [],
+    updated_by: req.currentUser!.id,
+    updated_at: nowIso(),
+  };
+  res.json({ ...existing, analysis: analyzeApiEndpoints(access.project.name, existing.endpoints) });
+});
+
+api.put('/projects/:projectId/api-spec', requireAuth, (req: AuthedRequest, res) => {
+  const access = getProjectAccess(param(req, 'projectId'), req.currentUser!.id);
+  if (!access) {
+    res.status(404).json({ detail: 'Project not found' });
+    return;
+  }
+  if (!EDIT_ROLES.has(access.member.role)) {
+    res.status(403).json({ detail: 'Insufficient permissions' });
+    return;
+  }
+  const validMethods = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
+  const rawEndpoints = Array.isArray(req.body?.endpoints) ? req.body.endpoints : [];
+  const endpoints: ApiEndpoint[] = rawEndpoints
+    .filter((e: unknown): e is Record<string, unknown> => isObj(e))
+    .map((e: Record<string, unknown>) => {
+      const m = str(e.method).toUpperCase();
+      return {
+        id: str(e.id) || uuid(),
+        method: (validMethods.has(m) ? m : 'GET') as ApiEndpoint['method'],
+        path: str(e.path).trim() || '/',
+        summary: str(e.summary).trim().slice(0, 200) || 'Endpoint operation',
+        tag: str(e.tag).trim().slice(0, 60) || 'General',
+        auth_required: Boolean(e.auth_required),
+        request_body_hint: str(e.request_body_hint).trim() || null,
+        response_codes: Array.isArray(e.response_codes)
+          ? e.response_codes.map((n: unknown) => Number(n)).filter((n: number) => Number.isInteger(n) && n >= 100 && n <= 599)
+          : [200],
+        linked_requirement_codes: strArr(e.linked_requirement_codes),
+      };
+    });
+  const record: ApiSpecRecord = {
+    project_id: access.project.id,
+    endpoints,
+    updated_by: req.currentUser!.id,
+    updated_at: nowIso(),
+  };
+  store.apiSpecs.set(access.project.id, record);
+  res.json({ ...record, analysis: analyzeApiEndpoints(access.project.name, endpoints) });
+});
+
+api.post('/projects/:projectId/api-spec/seed', requireAuth, (req: AuthedRequest, res) => {
+  const access = getProjectAccess(param(req, 'projectId'), req.currentUser!.id);
+  if (!access) {
+    res.status(404).json({ detail: 'Project not found' });
+    return;
+  }
+  if (!EDIT_ROLES.has(access.member.role)) {
+    res.status(403).json({ detail: 'Insufficient permissions' });
+    return;
+  }
+  const resource = access.project.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 24) || 'items';
+  const reqCodes = [...store.requirements.values()]
+    .filter((r) => r.project_id === access.project.id)
+    .slice(0, 3)
+    .map((r) => r.requirement_code);
+  const endpoints: ApiEndpoint[] = [
+    { id: uuid(), method: 'POST', path: '/api/v1/auth/login', summary: 'Authenticate user and issue access token', tag: 'Auth', auth_required: false, request_body_hint: '{ email, password }', response_codes: [200, 401], linked_requirement_codes: [] },
+    { id: uuid(), method: 'GET', path: `/api/v1/${resource}`, summary: `List ${resource}`, tag: 'Core', auth_required: true, response_codes: [200, 401], linked_requirement_codes: reqCodes },
+    { id: uuid(), method: 'POST', path: `/api/v1/${resource}`, summary: `Create new record in ${resource}`, tag: 'Core', auth_required: true, request_body_hint: '{ title, description }', response_codes: [201, 401, 422], linked_requirement_codes: reqCodes },
+    { id: uuid(), method: 'PATCH', path: `/api/v1/${resource}/{id}`, summary: `Update record in ${resource}`, tag: 'Core', auth_required: true, request_body_hint: '{ title, status }', response_codes: [200, 401, 404], linked_requirement_codes: [] },
+    { id: uuid(), method: 'DELETE', path: `/api/v1/${resource}/{id}`, summary: `Delete record in ${resource}`, tag: 'Core', auth_required: true, response_codes: [204, 401, 404], linked_requirement_codes: [] },
+  ];
+  const record: ApiSpecRecord = {
+    project_id: access.project.id,
+    endpoints,
+    updated_by: req.currentUser!.id,
+    updated_at: nowIso(),
+  };
+  store.apiSpecs.set(access.project.id, record);
+  res.json({ ...record, analysis: analyzeApiEndpoints(access.project.name, endpoints) });
+});
+
+// 4. Testing Studio
+api.get('/projects/:projectId/test-cases', requireAuth, (req: AuthedRequest, res) => {
+  const access = getProjectAccess(param(req, 'projectId'), req.currentUser!.id);
+  if (!access) {
+    res.status(404).json({ detail: 'Project not found' });
+    return;
+  }
+  const cases = [...store.testCases.values()]
+    .filter((t) => t.project_id === access.project.id)
+    .sort((a, b) => a.code.localeCompare(b.code));
+  const reqs = [...store.requirements.values()].filter((r) => r.project_id === access.project.id);
+  res.json({ cases, coverage: computeTestCoverage(reqs, cases) });
+});
+
+api.post('/projects/:projectId/test-cases', requireAuth, (req: AuthedRequest, res) => {
+  const access = getProjectAccess(param(req, 'projectId'), req.currentUser!.id);
+  if (!access) {
+    res.status(404).json({ detail: 'Project not found' });
+    return;
+  }
+  if (!EDIT_ROLES.has(access.member.role)) {
+    res.status(403).json({ detail: 'Insufficient permissions' });
+    return;
+  }
+  const title = str(req.body?.title).trim().slice(0, 200);
+  if (!title) {
+    res.status(422).json({ detail: 'Test case title is required' });
+    return;
+  }
+  const existingCount = [...store.testCases.values()].filter((t) => t.project_id === access.project.id).length;
+  const level = str(req.body?.level) as TestCaseItem['level'];
+  const priority = str(req.body?.priority) as TestCaseItem['priority'];
+  const status = str(req.body?.status) as TestCaseItem['status'];
+  const now = nowIso();
+  const item: TestCaseRecord = {
+    id: uuid(),
+    project_id: access.project.id,
+    code: str(req.body?.code).trim() || `TC-${String(existingCount + 1).padStart(3, '0')}`,
+    title,
+    level: ['unit', 'integration', 'e2e', 'performance'].includes(level) ? level : 'integration',
+    priority: ['critical', 'high', 'medium', 'low'].includes(priority) ? priority : 'medium',
+    preconditions: str(req.body?.preconditions).trim(),
+    steps: strArr(req.body?.steps),
+    expected_result: str(req.body?.expected_result).trim(),
+    status: ['draft', 'passed', 'failed', 'blocked'].includes(status) ? status : 'draft',
+    linked_requirement_codes: strArr(req.body?.linked_requirement_codes),
+    created_by: req.currentUser!.id,
+    created_at: now,
+    updated_at: now,
+  };
+  store.testCases.set(item.id, item);
+  res.status(201).json(item);
+});
+
+api.patch('/test-cases/:testCaseId', requireAuth, (req: AuthedRequest, res) => {
+  const item = store.testCases.get(param(req, 'testCaseId'));
+  if (!item) {
+    res.status(404).json({ detail: 'Test case not found' });
+    return;
+  }
+  const access = getProjectAccess(item.project_id, req.currentUser!.id);
+  if (!access || !EDIT_ROLES.has(access.member.role)) {
+    res.status(403).json({ detail: 'Insufficient permissions' });
+    return;
+  }
+  const nextStatus = str(req.body?.status) as TestCaseItem['status'];
+  if (['draft', 'passed', 'failed', 'blocked'].includes(nextStatus)) item.status = nextStatus;
+  if (req.body?.title !== undefined) item.title = str(req.body.title).trim().slice(0, 200) || item.title;
+  if (req.body?.expected_result !== undefined) item.expected_result = str(req.body.expected_result).trim();
+  item.updated_at = nowIso();
+  res.json(item);
+});
+
+api.delete('/test-cases/:testCaseId', requireAuth, (req: AuthedRequest, res) => {
+  const item = store.testCases.get(param(req, 'testCaseId'));
+  if (!item) {
+    res.status(404).json({ detail: 'Test case not found' });
+    return;
+  }
+  const access = getProjectAccess(item.project_id, req.currentUser!.id);
+  if (!access || !EDIT_ROLES.has(access.member.role)) {
+    res.status(403).json({ detail: 'Insufficient permissions' });
+    return;
+  }
+  store.testCases.delete(item.id);
+  res.status(204).send();
+});
+
+api.post('/projects/:projectId/test-cases/generate', requireAuth, (req: AuthedRequest, res) => {
+  const access = getProjectAccess(param(req, 'projectId'), req.currentUser!.id);
+  if (!access) {
+    res.status(404).json({ detail: 'Project not found' });
+    return;
+  }
+  if (!EDIT_ROLES.has(access.member.role)) {
+    res.status(403).json({ detail: 'Insufficient permissions' });
+    return;
+  }
+  const reqs = [...store.requirements.values()].filter((r) => r.project_id === access.project.id && r.status !== 'rejected');
+  const existing = [...store.testCases.values()].filter((t) => t.project_id === access.project.id);
+  const coveredCodes = new Set(existing.flatMap((t) => t.linked_requirement_codes));
+  const now = nowIso();
+  const created: TestCaseRecord[] = [];
+  let seq = existing.length + 1;
+
+  for (const r of reqs) {
+    if (coveredCodes.has(r.requirement_code)) continue;
+    const item: TestCaseRecord = {
+      id: uuid(),
+      project_id: access.project.id,
+      code: `TC-${String(seq++).padStart(3, '0')}`,
+      title: `Verify ${r.title}`,
+      level: r.requirement_type === 'non_functional' ? 'performance' : 'integration',
+      priority: r.priority,
+      preconditions: 'Authenticated user with access to the target workspace.',
+      steps: r.acceptance_criteria && r.acceptance_criteria.length > 0 ? r.acceptance_criteria : [`Exercise ${r.requirement_code}`, 'Confirm expected outcome and status'],
+      expected_result: r.acceptance_criteria?.[0] || r.description,
+      status: 'draft',
+      linked_requirement_codes: [r.requirement_code],
+      created_by: req.currentUser!.id,
+      created_at: now,
+      updated_at: now,
+    };
+    store.testCases.set(item.id, item);
+    created.push(item);
+  }
+  if (created.length === 0 && existing.length === 0) {
+    const starter: TestCaseRecord = {
+      id: uuid(),
+      project_id: access.project.id,
+      code: 'TC-001',
+      title: `Smoke test core workflow for ${access.project.name}`,
+      level: 'e2e',
+      priority: 'high',
+      preconditions: 'Application deployed and healthy.',
+      steps: ['Sign in with valid credentials', 'Create and load a primary record', 'Sign out cleanly'],
+      expected_result: 'Core journey succeeds with no console or API errors.',
+      status: 'draft',
+      linked_requirement_codes: [],
+      created_by: req.currentUser!.id,
+      created_at: now,
+      updated_at: now,
+    };
+    store.testCases.set(starter.id, starter);
+    created.push(starter);
+  }
+  const allCases = [...store.testCases.values()].filter((t) => t.project_id === access.project.id);
+  res.status(201).json({ created, cases: allCases, coverage: computeTestCoverage(reqs, allCases) });
+});
+
+// 5. Security Analysis Studio
+api.get('/projects/:projectId/security', requireAuth, (req: AuthedRequest, res) => {
+  const access = getProjectAccess(param(req, 'projectId'), req.currentUser!.id);
+  if (!access) {
+    res.status(404).json({ detail: 'Project not found' });
+    return;
+  }
+  const findings = [...store.securityFindings.values()]
+    .filter((f) => f.project_id === access.project.id)
+    .sort((a, b) => b.created_at.localeCompare(a.created_at));
+  res.json({
+    findings,
+    summary: {
+      total: findings.length,
+      open: findings.filter((f) => f.status === 'open').length,
+      mitigated: findings.filter((f) => f.status === 'mitigated').length,
+      critical: findings.filter((f) => f.status === 'open' && f.severity === 'critical').length,
+      high: findings.filter((f) => f.status === 'open' && f.severity === 'high').length,
+    },
+  });
+});
+
+api.post('/projects/:projectId/security/scan', requireAuth, (req: AuthedRequest, res) => {
+  const access = getProjectAccess(param(req, 'projectId'), req.currentUser!.id);
+  if (!access) {
+    res.status(404).json({ detail: 'Project not found' });
+    return;
+  }
+  if (!EDIT_ROLES.has(access.member.role)) {
+    res.status(403).json({ detail: 'Insufficient permissions' });
+    return;
+  }
+  const requirements = [...store.requirements.values()].filter((r) => r.project_id === access.project.id);
+  const dbTables = store.dbSchemas.get(access.project.id)?.tables ?? [];
+  const apiEndpoints = store.apiSpecs.get(access.project.id)?.endpoints ?? [];
+  const scanned = runSecurityScan({ requirements, dbTables, apiEndpoints });
+
+  // Remove prior open automated findings before inserting fresh scan results
+  for (const [id, existing] of store.securityFindings.entries()) {
+    if (existing.project_id === access.project.id && existing.source === 'automated' && existing.status === 'open') {
+      store.securityFindings.delete(id);
+    }
+  }
+  const now = nowIso();
+  for (const entry of scanned) {
+    const rec: SecurityFindingRecord = {
+      id: uuid(),
+      project_id: access.project.id,
+      ...entry,
+      status: 'open',
+      created_by: req.currentUser!.id,
+      created_at: now,
+      updated_at: now,
+    };
+    store.securityFindings.set(rec.id, rec);
+  }
+  const findings = [...store.securityFindings.values()]
+    .filter((f) => f.project_id === access.project.id)
+    .sort((a, b) => b.created_at.localeCompare(a.created_at));
+  res.json({
+    findings,
+    summary: {
+      total: findings.length,
+      open: findings.filter((f) => f.status === 'open').length,
+      mitigated: findings.filter((f) => f.status === 'mitigated').length,
+      critical: findings.filter((f) => f.status === 'open' && f.severity === 'critical').length,
+      high: findings.filter((f) => f.status === 'open' && f.severity === 'high').length,
+    },
+  });
+});
+
+api.post('/projects/:projectId/security/findings', requireAuth, (req: AuthedRequest, res) => {
+  const access = getProjectAccess(param(req, 'projectId'), req.currentUser!.id);
+  if (!access) {
+    res.status(404).json({ detail: 'Project not found' });
+    return;
+  }
+  if (!EDIT_ROLES.has(access.member.role)) {
+    res.status(403).json({ detail: 'Insufficient permissions' });
+    return;
+  }
+  const title = str(req.body?.title).trim().slice(0, 200);
+  if (!title) {
+    res.status(422).json({ detail: 'Finding title is required' });
+    return;
+  }
+  const category = str(req.body?.category) as SecurityFindingInput['category'];
+  const severity = str(req.body?.severity) as SecurityFindingInput['severity'];
+  const now = nowIso();
+  const rec: SecurityFindingRecord = {
+    id: uuid(),
+    project_id: access.project.id,
+    title,
+    category: ['authentication', 'authorization', 'data_protection', 'input_validation', 'transport', 'operations'].includes(category)
+      ? category
+      : 'operations',
+    severity: ['critical', 'high', 'medium', 'low'].includes(severity) ? severity : 'medium',
+    recommendation: str(req.body?.recommendation).trim() || 'Review and implement appropriate security controls.',
+    evidence: str(req.body?.evidence).trim() || 'Recorded manually in Security Analysis Studio.',
+    source: 'manual',
+    status: 'open',
+    created_by: req.currentUser!.id,
+    created_at: now,
+    updated_at: now,
+  };
+  store.securityFindings.set(rec.id, rec);
+  res.status(201).json(rec);
+});
+
+api.patch('/security/findings/:findingId', requireAuth, (req: AuthedRequest, res) => {
+  const rec = store.securityFindings.get(param(req, 'findingId'));
+  if (!rec) {
+    res.status(404).json({ detail: 'Finding not found' });
+    return;
+  }
+  const access = getProjectAccess(rec.project_id, req.currentUser!.id);
+  if (!access || !EDIT_ROLES.has(access.member.role)) {
+    res.status(403).json({ detail: 'Insufficient permissions' });
+    return;
+  }
+  const status = str(req.body?.status) as SecurityFindingRecord['status'];
+  if (!['open', 'mitigated', 'accepted'].includes(status)) {
+    res.status(422).json({ detail: 'Invalid finding status' });
+    return;
+  }
+  rec.status = status;
+  rec.updated_at = nowIso();
+  res.json(rec);
+});
+
+api.delete('/security/findings/:findingId', requireAuth, (req: AuthedRequest, res) => {
+  const rec = store.securityFindings.get(param(req, 'findingId'));
+  if (!rec) {
+    res.status(404).json({ detail: 'Finding not found' });
+    return;
+  }
+  const access = getProjectAccess(rec.project_id, req.currentUser!.id);
+  if (!access || !EDIT_ROLES.has(access.member.role)) {
+    res.status(403).json({ detail: 'Insufficient permissions' });
+    return;
+  }
+  store.securityFindings.delete(rec.id);
+  res.status(204).send();
+});
+
+// AI status & Gemini-powered generation endpoints (server-side only)
+api.get('/ai/status', (_req, res) => {
+  res.json({
+    provider: 'gemini',
+    configured: isGeminiConfigured(),
+    model: getGeminiModel(),
+  });
+});
+
+function handleGeminiError(err: unknown, res: Response, fallback: string) {
+  if (err instanceof GeminiConfigError) {
+    res.status(503).json({ detail: err.message });
+    return;
+  }
+  if (err instanceof GeminiUpstreamError) {
+    res.status(err.status).json({ detail: err.message });
+    return;
+  }
+  res.status(500).json({ detail: fallback });
+}
+
+function authorizeAiRequest(
+  req: AuthedRequest,
+  res: Response,
+  roleError: string,
+): { project: ProjectRecord; member: WorkspaceMemberRecord } | null {
   const projectId = str(req.body?.project_id);
   const access = getProjectAccess(projectId, req.currentUser!.id);
   if (!access) {
     res.status(404).json({ detail: 'Project not found' });
-    return false;
+    return null;
   }
   if (!EDIT_ROLES.has(access.member.role)) {
     res.status(403).json({ detail: roleError });
-    return false;
+    return null;
   }
-  if (!process.env.OPENAI_API_KEY) {
-    res.status(503).json({ detail: 'AI generation is not configured' });
-    return false;
+  if (!isGeminiConfigured()) {
+    res.status(503).json({ detail: 'AI generation is not configured. Set GEMINI_API_KEY in server secrets.' });
+    return null;
   }
-  return true;
+  return access;
 }
 
-api.post('/ai/requirements/generate', requireAuth, (req: AuthedRequest, res) => {
-  if (!ensureAiConfigured(req, res, 'Viewers cannot generate requirements')) return;
-  res.status(503).json({ detail: 'AI generation is not yet migrated to the Node.js runtime' });
+function createAgentRun(projectId: string, agentType: string, inputData: Record<string, unknown>): AgentRunRecord {
+  const now = nowIso();
+  const run: AgentRunRecord = {
+    id: uuid(),
+    project_id: projectId,
+    agent_type: agentType,
+    status: 'running',
+    model: getGeminiModel(),
+    input_data: inputData,
+    output_data: null,
+    error_message: null,
+    output_summary: null,
+    started_at: now,
+    completed_at: null,
+    created_at: now,
+  };
+  store.agentRuns.set(run.id, run);
+  return run;
+}
+
+api.post('/ai/requirements/generate', requireAuth, async (req: AuthedRequest, res) => {
+  const access = authorizeAiRequest(req, res, 'Viewers cannot generate requirements');
+  if (!access) return;
+  const idea = str(req.body?.idea).trim();
+  if (idea.length < 10) {
+    res.status(422).json({ detail: 'Describe the project idea in at least 10 characters.' });
+    return;
+  }
+
+  const run = createAgentRun(access.project.id, 'requirements_agent', { idea });
+  try {
+    const existingCodes = [...store.requirements.values()]
+      .filter((r) => r.project_id === access.project.id)
+      .map((r) => r.requirement_code);
+    const { model, data } = await generateRequirementsWithGemini({
+      projectName: access.project.name,
+      projectDescription: access.project.description,
+      projectType: access.project.project_type,
+      idea,
+      existingCodes,
+    });
+
+    const usedCodes = new Set(existingCodes);
+    const now = nowIso();
+    const createdRequirements: RequirementRecord[] = [];
+    for (const [idx, item] of (data.requirements ?? []).entries()) {
+      const reqType = item.requirement_type === 'non_functional' ? 'non_functional' : 'functional';
+      let code = str(item.requirement_code).trim().toUpperCase();
+      if (!code || usedCodes.has(code)) {
+        const prefix = reqType === 'non_functional' ? 'NFR' : 'FR';
+        let n = idx + 1;
+        while (usedCodes.has(`${prefix}-${String(n).padStart(3, '0')}`)) n += 1;
+        code = `${prefix}-${String(n).padStart(3, '0')}`;
+      }
+      usedCodes.add(code);
+
+      const criteria = strArr(item.acceptance_criteria);
+      const validationMessages: { code: string; message: string; suggestion?: string | null }[] = [];
+      let validationStatus: RequirementRecord['validation_status'] = 'valid';
+      if (criteria.length === 0) {
+        validationStatus = 'warning';
+        validationMessages.push({
+          code: 'missing_acceptance_criteria',
+          message: 'No acceptance criteria were provided.',
+          suggestion: 'Add measurable criteria before approval.',
+        });
+      }
+      if (!str(item.title).trim() || !str(item.description).trim()) {
+        validationStatus = 'invalid';
+        validationMessages.push({
+          code: 'incomplete_content',
+          message: 'Requirement title or description is missing.',
+        });
+      }
+
+      const record: RequirementRecord = {
+        id: uuid(),
+        project_id: access.project.id,
+        agent_run_id: run.id,
+        requirement_code: code,
+        title: str(item.title).trim(),
+        description: str(item.description).trim(),
+        requirement_type: reqType,
+        priority: ['critical', 'high', 'medium', 'low'].includes(item.priority) ? item.priority : 'medium',
+        acceptance_criteria: criteria.length > 0 ? criteria : null,
+        rationale: typeof item.rationale === 'string' ? item.rationale : null,
+        assumptions: strArr(item.assumptions),
+        status: 'ai_generated',
+        validation_status: validationStatus,
+        validation_messages: validationMessages.length > 0 ? validationMessages : null,
+        approved_by: null,
+        approved_at: null,
+        rejection_reason: null,
+        created_at: now,
+        updated_at: now,
+      };
+      store.requirements.set(record.id, record);
+      createdRequirements.push(record);
+    }
+
+    run.status = 'completed';
+    run.model = model;
+    run.output_summary = `Generated ${createdRequirements.length} requirement(s) via Gemini`;
+    run.output_data = { requirement_count: createdRequirements.length, project_summary: data.project_summary };
+    run.completed_at = nowIso();
+
+    res.status(201).json({
+      agent_run: run,
+      project_summary: data.project_summary || '',
+      requirements: createdRequirements,
+      ambiguities: strArr(data.ambiguities),
+      clarification_questions: strArr(data.clarification_questions),
+      technical_risks: strArr(data.technical_risks),
+      recommendations: strArr(data.recommendations),
+      assumptions: strArr(data.assumptions),
+    });
+  } catch (err) {
+    run.status = 'failed';
+    run.error_message = err instanceof Error ? err.message : 'Gemini generation failed';
+    run.completed_at = nowIso();
+    handleGeminiError(err, res, 'Requirements generation failed');
+  }
 });
-api.post('/ai/architectures/generate', requireAuth, (req: AuthedRequest, res) => {
-  if (!ensureAiConfigured(req, res, 'Viewers cannot generate architectures')) return;
-  res.status(503).json({ detail: 'AI generation is not yet migrated to the Node.js runtime' });
+
+api.post('/ai/architectures/generate', requireAuth, async (req: AuthedRequest, res) => {
+  const access = authorizeAiRequest(req, res, 'Viewers cannot generate architectures');
+  if (!access) return;
+
+  const approvedReqs = [...store.requirements.values()].filter(
+    (r) => r.project_id === access.project.id && r.status === 'approved',
+  );
+  if (approvedReqs.length === 0) {
+    res.status(422).json({ detail: 'Architecture generation requires at least one approved requirement.' });
+    return;
+  }
+  const architectureName = str(req.body?.architecture_name).trim() || 'System Architecture';
+  const run = createAgentRun(access.project.id, 'architecture_agent', {
+    architecture_name: architectureName,
+    approved_requirement_ids: approvedReqs.map((r) => r.id),
+  });
+
+  try {
+    const { model, data } = await generateArchitectureWithGemini({
+      projectName: access.project.name,
+      projectDescription: access.project.description,
+      projectType: access.project.project_type,
+      architectureName,
+      approvedRequirements: approvedReqs.map((r) => ({
+        id: r.id,
+        requirement_code: r.requirement_code,
+        title: r.title,
+        description: r.description,
+        requirement_type: r.requirement_type,
+        priority: r.priority,
+      })),
+    });
+
+    const validationErrors: string[] = [];
+    const validationWarnings: string[] = [];
+    const components = recArr(data.components);
+    if (components.length === 0) validationErrors.push('No system components were produced.');
+    const tracedIds = new Set(recArr(data.requirement_traceability).map((t) => str(t.requirement_id)));
+    for (const r of approvedReqs) {
+      if (!tracedIds.has(r.id)) {
+        validationWarnings.push(`Approved requirement ${r.requirement_code} is missing from requirement_traceability.`);
+      }
+    }
+    const validationResult = {
+      status: validationErrors.length > 0 ? 'invalid' : validationWarnings.length > 0 ? 'warning' : 'valid',
+      errors: validationErrors,
+      warnings: validationWarnings,
+      checks_performed: ['component_presence', 'requirement_traceability'],
+      traceability_summary: {
+        total_approved: approvedReqs.length,
+        traced: approvedReqs.filter((r) => tracedIds.has(r.id)).length,
+      },
+    };
+
+    const existing = [...store.architectures.values()].filter((a) => a.project_id === access.project.id);
+    const now = nowIso();
+    const techs = [
+      ...strArr(data.frontend?.technologies),
+      ...strArr(data.backend?.technologies),
+      ...strArr(data.database?.technologies),
+    ];
+    const arch: ArchitectureRecord = {
+      id: uuid(),
+      project_id: access.project.id,
+      name: str(data.architecture_name).trim() || architectureName,
+      description: str(data.summary).trim() || null,
+      architecture_type: str(data.architecture_pattern).trim() || 'modular_monolith',
+      version: existing.length + 1,
+      status: 'draft',
+      specification: data as unknown as Record<string, unknown>,
+      components,
+      technology_recommendations: [...new Set(techs)],
+      assumptions: recArr(data.assumptions).map((a) => str(a.statement)).filter(Boolean),
+      technical_risks: recArr(data.technical_risks).map((r) => str(r.statement)).filter(Boolean),
+      validation_results: [validationResult],
+      agent_run_id: run.id,
+      created_by: req.currentUser!.id,
+      reviewed_by: null,
+      review_comments: null,
+      approved_at: null,
+      rejected_at: null,
+      created_at: now,
+      updated_at: now,
+    };
+    store.architectures.set(arch.id, arch);
+
+    run.status = 'completed';
+    run.model = model;
+    run.output_summary = `Generated architecture v${arch.version} with ${components.length} component(s)`;
+    run.output_data = { architecture_id: arch.id, validation: validationResult };
+    run.completed_at = nowIso();
+
+    res.status(201).json({
+      architecture_id: arch.id,
+      project_id: arch.project_id,
+      architecture_name: arch.name,
+      architecture_pattern: arch.architecture_type,
+      specification: data,
+      components,
+      validation_results: validationResult,
+      requirement_traceability: data.requirement_traceability ?? [],
+      assumptions: data.assumptions ?? [],
+      technical_risks: data.technical_risks ?? [],
+      unresolved_decisions: data.unresolved_decisions ?? [],
+      agent_run: run,
+      status: arch.status,
+    });
+  } catch (err) {
+    run.status = 'failed';
+    run.error_message = err instanceof Error ? err.message : 'Gemini architecture generation failed';
+    run.completed_at = nowIso();
+    handleGeminiError(err, res, 'Architecture generation failed');
+  }
 });
-api.post('/ai/diagrams/generate', requireAuth, (req: AuthedRequest, res) => {
-  if (!ensureAiConfigured(req, res, 'Viewers cannot generate diagrams')) return;
-  res.status(503).json({ detail: 'AI generation is not yet migrated to the Node.js runtime' });
+
+api.post('/ai/diagrams/generate', requireAuth, async (req: AuthedRequest, res) => {
+  const access = authorizeAiRequest(req, res, 'Viewers cannot generate diagrams');
+  if (!access) return;
+
+  const archId = str(req.body?.architecture_id);
+  const arch = store.architectures.get(archId);
+  if (!arch || arch.project_id !== access.project.id) {
+    res.status(404).json({ detail: 'Architecture not found in this project' });
+    return;
+  }
+  const supported = new Set(['use_case', 'class', 'sequence', 'activity', 'component', 'deployment']);
+  const diagramType = str(req.body?.diagram_type) as 'use_case' | 'class' | 'sequence' | 'activity' | 'component' | 'deployment';
+  if (!supported.has(diagramType)) {
+    res.status(422).json({ detail: 'Unsupported diagram type' });
+    return;
+  }
+  const title = str(req.body?.title).trim() || `${diagramType.replace('_', ' ')} diagram`;
+  const description = typeof req.body?.description === 'string' ? req.body.description : undefined;
+  const approvedReqs = [...store.requirements.values()].filter(
+    (r) => r.project_id === access.project.id && r.status === 'approved',
+  );
+
+  const run = createAgentRun(access.project.id, 'uml_agent', {
+    architecture_id: archId,
+    diagram_type: diagramType,
+    title,
+  });
+
+  try {
+    const { model, data } = await generateDiagramWithGemini({
+      diagramType,
+      title,
+      description,
+      architectureId: arch.id,
+      architectureSummary: {
+        name: arch.name,
+        pattern: arch.architecture_type,
+        components: arch.components.slice(0, 20),
+      },
+      approvedRequirements: approvedReqs.map((r) => ({
+        id: r.id,
+        requirement_code: r.requirement_code,
+        title: r.title,
+      })),
+    });
+
+    const spec: Record<string, unknown> = {
+      ...data,
+      title: str(data.title) || title,
+      description: str(data.description) || description || `${diagramType.replace('_', ' ')} diagram for ${arch.name}`,
+      source_architecture_id: arch.id,
+    };
+    const mermaid = renderMermaidFromSpec(diagramType, spec);
+    const now = nowIso();
+    const diagram: DiagramRecord = {
+      id: uuid(),
+      project_id: access.project.id,
+      architecture_id: arch.id,
+      name: str(spec.title),
+      diagram_type: diagramType,
+      description: str(spec.description),
+      version: 1,
+      status: 'draft',
+      specification: spec,
+      mermaid_source: mermaid,
+      validation_results: [],
+      metadata_json: {},
+      agent_run_id: run.id,
+      created_by: req.currentUser!.id,
+      reviewed_by: null,
+      review_comments: null,
+      approved_at: null,
+      rejected_at: null,
+      created_at: now,
+      updated_at: now,
+    };
+    const validation = validateDiagramSpec(diagram);
+    diagram.validation_results = [validation];
+    store.diagrams.set(diagram.id, diagram);
+    appendDiagramVersion(diagram, req.currentUser!.id);
+
+    run.status = 'completed';
+    run.model = model;
+    run.output_summary = `Generated ${diagramType} diagram "${diagram.name}"`;
+    run.output_data = { diagram_id: diagram.id, validation };
+    run.completed_at = nowIso();
+
+    res.status(201).json({
+      diagram_id: diagram.id,
+      project_id: diagram.project_id,
+      architecture_id: arch.id,
+      diagram_type: diagram.diagram_type,
+      title: diagram.name,
+      specification: spec,
+      mermaid_source: mermaid,
+      validation_results: validation,
+      version: diagram.version,
+      status: diagram.status,
+      agent_run: run,
+    });
+  } catch (err) {
+    run.status = 'failed';
+    run.error_message = err instanceof Error ? err.message : 'Gemini diagram generation failed';
+    run.completed_at = nowIso();
+    handleGeminiError(err, res, 'Diagram generation failed');
+  }
 });
-api.post('/ai/uiux/generate', requireAuth, (req: AuthedRequest, res) => {
-  if (!ensureAiConfigured(req, res, 'Viewers cannot generate UI/UX designs')) return;
-  res.status(503).json({ detail: 'AI generation is not yet migrated to the Node.js runtime' });
+
+api.post('/ai/uiux/generate', requireAuth, async (req: AuthedRequest, res) => {
+  const access = authorizeAiRequest(req, res, 'Viewers cannot generate UI/UX designs');
+  if (!access) return;
+
+  const approvedReqs = [...store.requirements.values()].filter(
+    (r) => r.project_id === access.project.id && r.status === 'approved',
+  );
+  if (approvedReqs.length === 0) {
+    res.status(409).json({ detail: 'UI/UX generation requires at least one approved requirement.' });
+    return;
+  }
+
+  const archId = typeof req.body?.architecture_id === 'string' && req.body.architecture_id ? req.body.architecture_id : null;
+  if (archId) {
+    const arch = store.architectures.get(archId);
+    if (!arch || arch.project_id !== access.project.id) {
+      res.status(404).json({ detail: 'Architecture not found in this project' });
+      return;
+    }
+  }
+  const dsId = typeof req.body?.design_system_id === 'string' && req.body.design_system_id ? req.body.design_system_id : null;
+  if (dsId) {
+    const ds = store.designSystems.get(dsId);
+    if (!ds || ds.project_id !== access.project.id) {
+      res.status(404).json({ detail: 'Design system not found in this project' });
+      return;
+    }
+  }
+
+  const targetPlatform: 'web' | 'mobile' | 'both' =
+    req.body?.target_platform === 'mobile' || req.body?.target_platform === 'both'
+      ? req.body.target_platform
+      : 'web';
+  const designPreferences = strArr(req.body?.design_preferences);
+  const instructions = typeof req.body?.generation_instructions === 'string' ? req.body.generation_instructions : null;
+
+  const run = createAgentRun(access.project.id, 'uiux_agent', {
+    architecture_id: archId,
+    design_system_id: dsId,
+    target_platform: targetPlatform,
+    approved_requirement_ids: approvedReqs.map((r) => r.id),
+  });
+
+  try {
+    const { model, data } = await generateUIUXWithGemini({
+      projectName: access.project.name,
+      projectDescription: access.project.description,
+      targetPlatform,
+      designPreferences,
+      instructions,
+      approvedRequirements: approvedReqs.map((r) => ({
+        id: r.id,
+        requirement_code: r.requirement_code,
+        title: r.title,
+        description: r.description,
+      })),
+    });
+
+    const screenIdByKey = new Map<string, string>();
+    const rawScreens = data.screens ?? [];
+    for (const s of rawScreens) {
+      screenIdByKey.set(s.screen_key, uuid());
+    }
+
+    const now = nowIso();
+    const savedScreens: ScreenDesignRecord[] = [];
+    for (const s of rawScreens) {
+      const screenId = screenIdByKey.get(s.screen_key)!;
+      const isMobile = s.platform === 'ios' || s.platform === 'android';
+      const spec: Record<string, unknown> = {
+        metadata: { screen_type: s.screen_type || 'page', platform: s.platform || 'web' },
+        viewport: isMobile
+          ? { width: 390, height: 844, unit: 'px', orientation: 'portrait' }
+          : { width: 1440, height: 900, unit: 'px', orientation: 'landscape' },
+        screen_key: s.screen_key,
+        purpose: s.purpose,
+        source_requirement_ids: strArr(s.source_requirement_ids).filter((id) =>
+          approvedReqs.some((r) => r.id === id),
+        ),
+        source_architecture_id: archId,
+        layout_regions: (s.layout_regions ?? []).map((reg, i) => ({
+          id: reg.id || `region_${i + 1}`,
+          name: reg.name,
+          region_type: reg.region_type || 'main',
+          description: reg.description || '',
+          order: typeof reg.order === 'number' ? reg.order : i,
+          component_reference_ids: strArr(reg.component_reference_ids),
+        })),
+        component_references: (s.component_references ?? []).map((comp, i) => ({
+          id: comp.id || `comp_${i + 1}`,
+          component_key: comp.component_key || 'card',
+          purpose: comp.purpose || '',
+          region_id: comp.region_id || null,
+          properties: {
+            label: comp.label || null,
+            text: comp.text || null,
+            design_token_ids: [],
+          },
+        })),
+        navigation_references: (s.navigation_targets ?? [])
+          .map((nav) => {
+            const targetId = screenIdByKey.get(nav.target_screen_key);
+            if (!targetId) return null;
+            return {
+              id: nav.id || uuid(),
+              target_screen_id: targetId,
+              label: nav.label || 'Navigate',
+              trigger: nav.trigger || 'Click',
+            };
+          })
+          .filter(Boolean),
+        application_states: s.application_states ?? [],
+        accessibility: {
+          semantic_landmarks: ['header', 'main', 'nav'],
+          keyboard_navigation: true,
+          focus_order: [],
+          screen_reader_notes: [],
+          considerations: strArr(s.accessibility_considerations),
+        },
+        assumptions: strArr(s.assumptions),
+      };
+
+      const record: ScreenDesignRecord = {
+        id: screenId,
+        project_id: access.project.id,
+        architecture_id: archId,
+        name: s.name || 'Generated Screen',
+        description: s.description || null,
+        screen_type: s.screen_type || 'page',
+        platform: s.platform || 'web',
+        specification: spec,
+        version: 1,
+        status: 'draft',
+        created_by: req.currentUser!.id,
+        agent_run_id: run.id,
+        reviewed_by: null,
+        review_comments: null,
+        approved_at: null,
+        rejected_at: null,
+        created_at: now,
+        updated_at: now,
+      };
+      store.screens.set(record.id, record);
+      appendScreenVersion(record, req.currentUser!.id);
+      savedScreens.push(record);
+    }
+
+    const covered = new Set<string>();
+    for (const sc of savedScreens) {
+      for (const rid of strArr(sc.specification.source_requirement_ids)) covered.add(rid);
+    }
+    const uncovered = approvedReqs.filter((r) => !covered.has(r.id)).map((r) => r.id);
+    const validation = {
+      status: uncovered.length > 0 ? 'warning' : 'valid',
+      errors: [] as string[],
+      warnings: uncovered.length > 0 ? [`${uncovered.length} approved requirement(s) are not yet linked to a generated screen.`] : [],
+      checks_performed: ['requirement_coverage', 'navigation_references', 'screen_structure'],
+      findings: uncovered.map((rid) => ({
+        rule_id: 'uncovered_requirement',
+        severity: 'warning',
+        status: 'warning',
+        message: 'Approved requirement is not linked to any generated screen.',
+        screen_id: null,
+        requirement_ids: [rid],
+      })),
+      uncovered_requirement_ids: uncovered,
+    };
+
+    run.status = 'completed';
+    run.model = model;
+    run.output_summary = `Generated ${savedScreens.length} screen draft(s) via Gemini`;
+    run.output_data = { screen_ids: savedScreens.map((s) => s.id), validation };
+    run.completed_at = nowIso();
+
+    res.json({
+      project_id: access.project.id,
+      architecture_id: archId,
+      design_system_id: dsId,
+      status: validation.status,
+      screens: savedScreens,
+      validation,
+      clarification_questions: strArr(data.clarification_questions),
+      assumptions: strArr(data.assumptions),
+      agent_run: run,
+    });
+  } catch (err) {
+    run.status = 'failed';
+    run.error_message = err instanceof Error ? err.message : 'Gemini UI/UX generation failed';
+    run.completed_at = nowIso();
+    handleGeminiError(err, res, 'UI/UX generation failed');
+  }
 });
 
 app.use(API_PREFIX, api);
@@ -2246,6 +3723,7 @@ async function start() {
   const distDir = path.resolve(__dirname, 'frontend', 'dist');
   const isProd = process.env.NODE_ENV === 'production';
 
+  let closeVite: (() => Promise<void>) | null = null;
   if (isProd && fs.existsSync(distDir)) {
     app.use(express.static(distDir));
     app.use((req, res) => {
@@ -2262,15 +3740,30 @@ async function start() {
       server: {
         middlewareMode: true,
         hmr: false,
+        ws: false,
       },
       appType: 'spa',
     });
+    closeVite = () => vite.close();
     app.use(vite.middlewares);
   }
 
-  app.listen(PORT, HOST, () => {
+  const httpServer = app.listen(PORT, HOST, () => {
     console.log(`Zral AI running on http://${HOST}:${PORT}`);
   });
+
+  const shutdown = () => {
+    httpServer.close(() => {
+      if (closeVite) {
+        closeVite().finally(() => process.exit(0));
+      } else {
+        process.exit(0);
+      }
+    });
+    setTimeout(() => process.exit(0), 2000).unref();
+  };
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
 }
 
 start().catch((err) => {

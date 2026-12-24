@@ -1,5 +1,8 @@
 {
   "name": "Zral AI",
   "description": "Engineering design platform for turning software ideas into structured requirements, system architectures, UML diagrams, and UI/UX specifications.",
-  "requestFramePermissions": []
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }

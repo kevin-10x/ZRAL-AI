@@ -6,3 +6,12 @@
 **/__pycache__
 **/.pytest_cache
 frontend/dist
+frontend/tests
+backend
+docs
+.github
+.vscode
+cloudbuild.yaml
+docker-compose.yml
+README.md
+container-validation.json
