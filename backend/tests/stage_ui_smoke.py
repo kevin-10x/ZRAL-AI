@@ -25,6 +25,7 @@ DB_URL = os.environ["ZRAL_STAGE_DB_URL"]
 parsed = urlsplit(DB_URL)
 assert parsed.hostname in ("127.0.0.1", "localhost") and parsed.path in ("/zral_billing_stage", "/zral_billing_ci")
 venv = os.environ.get("ZRAL_STAGE_PYTHON", sys.executable)
+CENTRAL = os.environ.get("ZRAL_CENTRAL_STAGE_FIXTURE") == "1"
 with socket.socket() as sock:
     sock.bind(("127.0.0.1", 0))
     port = sock.getsockname()[1]
@@ -44,7 +45,7 @@ def api(path, method="GET", body=None, token=None):
 
 
 def start(env, log, *, fixture=True):
-    entrypoint = "tests.stage_fixture:create_app" if fixture else "app.staging:create_app"
+    entrypoint = ("tests.central_stage_fixture:create_app" if CENTRAL else "tests.stage_fixture:create_app") if fixture else "app.staging:create_app"
     process = subprocess.Popen([venv, "-m", "uvicorn", entrypoint, "--factory", "--host", "127.0.0.1", "--port", str(port), "--no-proxy-headers"], cwd=BACKEND, env=env, stdout=log, stderr=subprocess.STDOUT)
     for _ in range(100):
         if process.poll() is not None:
@@ -89,6 +90,14 @@ def main():
             "OPENAI_API_KEY": "", "GEMINI_API_KEY": "",
             "ZRAL_STAGE_UI_FIXTURE": "1", "ZRAL_STAGE_FIXTURE_CONTROL": str(control), "ZRAL_STAGE_FIXTURE_AUDIT": str(audit),
         }
+        if CENTRAL:
+            env.update({
+                "PAYSTACK_BILLING_MODE": "central-test", "PAYSTACK_SECRET_KEY": "",
+                "PAYSTACK_MONTHLY_AMOUNT_MINOR": "0", "PAYSTACK_CALLBACK_URL": "",
+                "CENTRAL_BILLING_ORIGIN": "https://billing.example.test",
+                "CENTRAL_BILLING_ASSERTION_KEY": "Z"*43,
+                "ZRAL_STAGE_CENTRAL_DATABASE": str(Path(directory)/"central.sqlite"),
+            })
         email = "fixture-" + uuid4().hex[:10] + "@example.org"
         password = "Synthetic testing only password 2027"
         log = log_path.open("w+")
@@ -108,7 +117,7 @@ def main():
                     target = urlsplit(route.request.url)
                     if target.hostname == "127.0.0.1" and target.port == port:
                         route.continue_()
-                    elif target.hostname == "checkout.paystack.com" and target.path.startswith("/fixture-zral-"):
+                    elif target.hostname == "checkout.paystack.com" and target.path.startswith(("/fixture-zral-","/fixture-hzb-test-")):
                         provider_nav.append(target.path)
                         route.fulfill(status=200, content_type="text/html", body="<h1>Intercepted synthetic checkout; no provider call</h1>")
                     else:
@@ -161,7 +170,9 @@ def main():
                 page.goto(base + "/billing?" + urlencode({"workspace_id": workspace_id}))
                 expect(page.get_by_text("Test price:", exact=False)).to_be_visible()
                 expect(page.get_by_text("No verified sandbox payment", exact=False)).to_be_visible()
-                assert "100.00" in page.get_by_text("Test price:", exact=False).text_content()
+                assert ("500.00" if CENTRAL else "100.00") in page.get_by_text("Test price:", exact=False).text_content()
+                if CENTRAL:
+                    expect(page.get_by_label("Test payment channel")).to_have_value("mobile_money")
                 # Commit real intent, then simulate response lost before client receives checkout.
                 def lose_response(route):
                     response = route.fetch()
@@ -174,11 +185,12 @@ def main():
                 page.unroute(checkout_glob)
                 page.reload()
                 expect(page.get_by_text("Unconfirmed", exact=False).first).to_be_visible()
-                expect(page.get_by_role("button", name="Retry same test checkout")).to_be_visible()
+                retry_label = "Resume existing test checkout" if CENTRAL else "Retry same test checkout"
+                expect(page.get_by_role("button", name=retry_label)).to_be_visible()
                 response_status, billing = api(f"/workspaces/{workspace_id}/billing", token=token)
                 assert response_status == 200 and len(billing["payments"]) == 1
                 ref = billing["payments"][0]["reference"]
-                page.get_by_role("button", name="Retry same test checkout").click()
+                page.get_by_role("button", name=retry_label).click()
                 expect(page.get_by_text("Intercepted synthetic checkout", exact=False)).to_be_visible()
                 assert len(provider_nav) == 1 and audit.read_text().splitlines().count("initialize") == 1
                 # Callback is locally simulated; no navigation to Paystack actually reached the network.
@@ -198,6 +210,26 @@ def main():
                 assert all(code == 200 and payload["access_until"] == now for code, payload in result)
                 assert audit.read_text().splitlines().count("verify") == 2
                 print("PASS KES mobile billing, response-loss idempotency, callback pending and verified states, concurrent replay")
+                if CENTRAL:
+                    expect(page.get_by_text("Verified test pass active.", exact=False)).to_be_visible()
+                    expect(page.get_by_role("button", name="Open Paystack test checkout")).to_be_disabled()
+                    # A distinct fictional workspace experiences an uncertain provider response.
+                    _, uncertain_workspace = api("/workspaces", "POST", {"name":"Uncertain central fixture","workspace_type":"team"}, token)
+                    uncertain_id = uncertain_workspace["id"]
+                    control.write_text('{"state":"pending","loseInitialize":true}')
+                    page.goto(base + "/billing?" + urlencode({"workspace_id":uncertain_id}))
+                    expect(page.get_by_label("Test payment channel")).to_be_enabled()
+                    page.get_by_label("Test payment channel").select_option("card")
+                    page.get_by_role("button", name="Open Paystack test checkout").click()
+                    expect(page.get_by_text("Checkout not confirmed", exact=False)).to_be_visible()
+                    page.get_by_role("button", name="Refresh status").click()
+                    expect(page.get_by_text("Checkout response uncertain.", exact=False)).to_be_visible()
+                    expect(page.get_by_role("button", name="Resume existing test checkout")).to_be_disabled()
+                    expect(page.get_by_label("Checkout reference")).to_have_value(__import__("re").compile(r"^hzb-test-"))
+                    assert api(f"/workspaces/{uncertain_id}/billing", token=token)[1]["access_until"] is None
+                    assert audit.read_text().splitlines().count("initialize")==2
+                    control.write_text('{"state":"success","loseInitialize":false}')
+                    print("PASS central manual renewal active guard, card selection and irreconcilable checkout recovery")
 
                 # Authenticated second tenant cannot retrieve project/payment reference.
                 other_email = "other-" + uuid4().hex[:10] + "@example.org"
@@ -219,7 +251,7 @@ def main():
                 assert not blocked, f"Unexpected external resource attempts: {blocked!r}"
                 print("PASS restart persistence (session, workspace, project, snapshot, billing ledger), zero external requests")
                 stop(process)
-                disabled_env = {**env, "PAYSTACK_BILLING_MODE": "disabled", "PAYSTACK_SECRET_KEY": "", "ZRAL_STAGE_UI_FIXTURE": ""}
+                disabled_env = {**env, "PAYSTACK_BILLING_MODE": "disabled", "PAYSTACK_SECRET_KEY": "", "ZRAL_STAGE_UI_FIXTURE": "", "CENTRAL_BILLING_ORIGIN": "", "CENTRAL_BILLING_ASSERTION_KEY": ""}
                 process = start(disabled_env, log, fixture=False)
                 page.goto(base + "/billing?" + urlencode({"workspace_id":workspace_id}))
                 expect(page.get_by_text("Sandbox billing is disabled", exact=False)).to_be_visible()

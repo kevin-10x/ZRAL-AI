@@ -5,13 +5,14 @@ import { useAuth } from '../contexts/AuthContext';
 
 const money = (minor: number) => new Intl.NumberFormat('en-KE', { style: 'currency', currency: 'KES' }).format(minor / 100);
 const date = (value: string) => new Date(value).toLocaleString('en-KE', { timeZone: 'Africa/Nairobi' });
-const refPattern = /^zral-[a-f0-9]{32}$/;
+const directReference = /^zral-[a-f0-9]{32}$/;
+const centralReference = /^hzb-test-[a-f0-9-]{36}$/;
 const idPattern = /^[a-f0-9-]{36}$/i;
 
 function validStatus(response: BillingStatus): boolean {
   return response.enabled === true && response.mode === 'test' && response.currency === 'KES' &&
     Number.isSafeInteger(response.amount_minor) && response.amount_minor > 0 && response.period_days === 30 &&
-    Array.isArray(response.payments);
+    Array.isArray(response.payments) && (response.backend === undefined || (response.backend === 'central' && response.amount_minor === 50000 && response.production_entitlement === false && typeof response.test_pass_active === 'boolean'));
 }
 
 export default function Billing() {
@@ -25,10 +26,14 @@ export default function Billing() {
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
   const [requestId, setRequestId] = useState('');
+  const [channel, setChannel] = useState<'card' | 'mobile_money'>('mobile_money');
   const [loading, setLoading] = useState(false);
   const [loadedWorkspace, setLoadedWorkspace] = useState('');
   const [refresh, setRefresh] = useState(0);
   const key = `zral-billing-intent:${user?.id ?? ''}:${workspaceId}`;
+  const centralMode = status?.backend === 'central';
+  const storageKey = key + (centralMode ? ':central' : ':direct');
+  const refPattern = centralMode ? centralReference : directReference;
 
   const loadWorkspaces = useCallback(() => {
     api.workspaces().then(setWorkspaces).catch(() => setMessage('Unable to load your workspaces. Reconnect and use Refresh status.'));
@@ -37,19 +42,33 @@ export default function Billing() {
 
   useEffect(() => {
     setStatus(null); setLoadedWorkspace(''); setMessage('');
-    const saved = sessionStorage.getItem(key) ?? '';
-    setRequestId(idPattern.test(saved) ? saved : '');
+    setRequestId(''); setChannel('mobile_money');
     if (!workspaceId) return;
     let active = true;
     setLoading(true);
     api.billing(workspaceId).then((result) => {
       if (active && validStatus(result)) {
         setStatus(result); setLoadedWorkspace(workspaceId);
+        // Staging modes use separate intent namespaces; switching test backend
+        // never reuses the other backend's saved request or channel.
+        const selectedKey = key + (result.backend === 'central' ? ':central' : ':direct');
+        const saved = sessionStorage.getItem(selectedKey) ?? '';
+        setRequestId(idPattern.test(saved) ? saved : '');
+        const savedChannel = sessionStorage.getItem(selectedKey + ':channel');
+        setChannel(savedChannel === 'card' ? 'card' : 'mobile_money');
         // Recovery also works after a closed tab: the owner ledger holds intents.
-        const recent = result.payments.find(p => p.state === 'unconfirmed' && p.request_id);
+        const recent = result.payments.find(p => p.state === 'unconfirmed' && (result.backend === 'central' || p.request_id));
+        if (result.backend === 'central') {
+          if (result.pending_channel) setChannel(result.pending_channel);
+          if (result.test_pass_active) {
+            // An existing confirmed pass blocks renewal; use a fresh key only
+            // after expiry. The central ledger remains authoritative.
+            sessionStorage.removeItem(selectedKey); sessionStorage.removeItem(selectedKey + ':channel'); setRequestId('');
+          }
+        }
         if (recent?.request_id && !saved) {
           setRequestId(recent.request_id);
-          sessionStorage.setItem(key, recent.request_id);
+          sessionStorage.setItem(selectedKey, recent.request_id);
         } else if (saved && !result.payments.some(p => p.request_id === saved)) {
           // Keep a saved request ID after an ambiguous network failure; retry
           // with it, never silently create a duplicate checkout.
@@ -62,14 +81,26 @@ export default function Billing() {
   }, [workspaceId, key, refresh]);
 
   const enabled = status !== null && loadedWorkspace === workspaceId && !busy && !loading;
+  const canCheckout = enabled && (!centralMode || (!status?.test_pass_active && status?.pending_status !== 'initialization-uncertain'));
   async function checkout() {
-    if (!enabled) return;
+    if (!canCheckout) return;
     setBusy(true); setMessage('');
     try {
       const id = requestId || crypto.randomUUID();
       // Save before fetching; a lost response must reuse this exact request.
-      sessionStorage.setItem(key, id); setRequestId(id);
-      const result = await api.billingCheckout(workspaceId, id);
+      sessionStorage.setItem(storageKey, id); setRequestId(id);
+      if (centralMode) sessionStorage.setItem(storageKey + ':channel', channel);
+      const result = await api.billingCheckout(workspaceId, id, centralMode ? channel : undefined);
+      if (centralMode) {
+        if (result.mode !== 'test' || result.backend !== 'central' || result.production_entitlement !== false) throw new Error('Invalid central sandbox response');
+        if (!result.authorization_url) {
+          // A duplicate/uncertain checkout or active pass is not payment success.
+          if (result.reference && centralReference.test(result.reference)) setReference(result.reference);
+          setRefresh(n => n + 1);
+          return;
+        }
+      }
+      if (!result.authorization_url || !result.reference) throw new Error('No hosted checkout URL');
       const url = new URL(result.authorization_url);
       if (result.mode !== 'test' || !refPattern.test(result.reference) ||
           url.protocol !== 'https:' || url.host !== 'checkout.paystack.com' ||
@@ -85,13 +116,13 @@ export default function Billing() {
     setBusy(true); setMessage('');
     try {
       const result = await api.billingVerify(workspaceId, target);
-      if (result.mode !== 'test' || !['success', 'pending'].includes(result.status)) throw new Error('Invalid sandbox verification');
+      if (result.mode !== 'test' || !['success', 'pending'].includes(result.status) || (centralMode && (result.backend !== 'central' || result.production_entitlement !== false))) throw new Error('Invalid sandbox verification');
       if (result.status === 'success') {
         const fresh = await api.billing(workspaceId);
         if (!validStatus(fresh)) throw new Error('Billing unavailable');
         setStatus(fresh);
         const stillOpen = fresh.payments.find(p => p.request_id === requestId);
-        if (!stillOpen) { sessionStorage.removeItem(key); setRequestId(''); }
+        if (!stillOpen) { sessionStorage.removeItem(storageKey); sessionStorage.removeItem(storageKey + ':channel'); setRequestId(''); }
         setMessage('Sandbox payment verified. No real funds or production features were activated.');
       } else {
         setMessage('Payment is not confirmed. No access has been granted for this reference. Recheck after reconnecting.');
@@ -102,15 +133,16 @@ export default function Billing() {
   }
   function selectPayment(payment: BillingStatus['payments'][number]) {
     setReference(payment.reference);
+    if (centralMode && payment.channel) setChannel(payment.channel);
     if (payment.request_id && idPattern.test(payment.request_id)) {
-      setRequestId(payment.request_id); sessionStorage.setItem(key, payment.request_id);
+      setRequestId(payment.request_id); sessionStorage.setItem(storageKey, payment.request_id);
     }
     setMessage('');
   }
   function resetIntent() {
     // The operator must explicitly choose a new test intent after reconciling the previous one.
     if (!window.confirm('Start a different TEST checkout only if you have reconciled the previous reference. Do not pay twice. Continue?')) return;
-    setReference(''); setRequestId(''); sessionStorage.removeItem(key); setMessage('Ready for a new test checkout.');
+    setReference(''); setRequestId(''); sessionStorage.removeItem(storageKey); sessionStorage.removeItem(storageKey + ':channel'); setMessage('Ready for a new test checkout.');
   }
   return <div className="workspace-page"><main className="workspace-main billing-main">
     <button className="secondary-button" type="button" onClick={() => navigate('/workspaces')}>← Workspaces</button>
@@ -127,17 +159,22 @@ export default function Billing() {
         <p>Test price: {money(status.amount_minor)} for 30 days, one-time prepaid renewal.</p>
         <p>Pay by available sandbox methods on Paystack hosted checkout. M-Pesa and card access depend on the merchant's test account. No automatic debit.</p>
         <p>Recorded test access until (EAT): {status.access_until ? date(status.access_until) : 'No verified sandbox payment'}</p>
-        <button type="button" className="primary-button" disabled={!enabled} onClick={() => void checkout()}>{requestId ? 'Retry same test checkout' : 'Open Paystack test checkout'}</button>
-        {requestId && <button type="button" className="secondary-button" disabled={!enabled} onClick={resetIntent}>Start a different test checkout</button>}
+        {centralMode && <><p>Central sandbox: KES 500 per workspace per 30 days. No live AI quota or unlimited generation included.</p>
+          <label className="auth-field"><span>Test payment channel</span><select value={channel} disabled={!canCheckout || !!requestId || !!status.pending_channel} onChange={e => setChannel(e.target.value === 'card' ? 'card' : 'mobile_money')}><option value="mobile_money">M-Pesa / mobile money (test)</option><option value="card">Card (test)</option></select></label>
+          {status.test_pass_active && <p>Verified test pass active. Manual renewal opens after expiry; no automatic debit.</p>}
+          {status.pending_status === 'initialization-uncertain' && <p role="alert">Checkout response uncertain. Verify the existing reference or ask the staging operator to reconcile. Do not start another payment.</p>}
+        </>}
+        <button type="button" className="primary-button" disabled={!canCheckout} onClick={() => void checkout()}>{centralMode && status.pending_status ? 'Resume existing test checkout' : requestId ? 'Retry same test checkout' : 'Open Paystack test checkout'}</button>
+        {requestId && !centralMode && <button type="button" className="secondary-button" disabled={!enabled} onClick={resetIntent}>Start a different test checkout</button>}
       </>}
-      <label className="auth-field"><span>Checkout reference</span><input value={reference} disabled={!enabled} onChange={(e) => setReference(e.target.value)} placeholder="zral-…" maxLength={37} /></label>
+      <label className="auth-field"><span>Checkout reference</span><input value={reference} disabled={!enabled} onChange={(e) => setReference(e.target.value)} placeholder={centralMode ? "hzb-test-…" : "zral-…"} maxLength={centralMode ? 45 : 37} /></label>
       <button type="button" className="secondary-button" disabled={!enabled || !refPattern.test(reference)} onClick={() => void verify()}>Verify test payment</button>
       <p role="status" aria-live="polite">{message}</p>
     </form>
     {status?.payments.length ? <section className="billing-history"><h2>Recent test payment records</h2>
       {status.payments.map(payment => <article className="billing-record" key={payment.reference}>
         <strong>{money(payment.amount_minor)} · {payment.state === 'verified' ? 'Verified test payment' : 'Unconfirmed'}</strong>
-        <p>{date(payment.created_at)}</p><code>{payment.reference}</code>
+        <p>{payment.created_at ? date(payment.created_at) : 'Pending confirmation · time not supplied by central ledger'}</p><code>{payment.reference}</code>
         {payment.state === 'unconfirmed' && <button type="button" className="secondary-button" disabled={!enabled} onClick={() => selectPayment(payment)}>{payment.can_resume ? 'Resume or verify this reference' : 'Select reference to verify'}</button>}
       </article>)}
     </section> : null}

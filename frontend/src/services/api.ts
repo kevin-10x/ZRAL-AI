@@ -155,17 +155,19 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
 }
 
 export type BillingPayment = {
-  reference: string; state: 'verified' | 'unconfirmed'; amount_minor: number; created_at: string;
-  access_until: string | null; can_resume: boolean; request_id: string | null;
+  reference: string; state: 'verified' | 'unconfirmed'; amount_minor: number; created_at: string | null;
+  access_until: string | null; can_resume: boolean; request_id: string | null; channel?: 'card' | 'mobile_money';
 };
 export type BillingStatus = {
   enabled: boolean; mode: 'test'; currency: 'KES'; amount_minor: number; period_days: number; access_until: string | null; payments: BillingPayment[];
+  backend?: 'central'; test_pass_active?: boolean; production_entitlement?: false;
+  pending_channel?: 'card' | 'mobile_money' | null; pending_status?: 'awaiting-verification' | 'initialization-uncertain' | null;
 }
 const billingTimeout = () => AbortSignal.timeout(12000);
 export const api = {
   billing: (workspaceId: string) => request<BillingStatus>(`/workspaces/${encodeURIComponent(workspaceId)}/billing`, { signal: billingTimeout() }),
-  billingCheckout: (workspaceId: string, requestId: string) => request<{ mode: 'test'; reference: string; authorization_url: string }>(`/workspaces/${encodeURIComponent(workspaceId)}/billing/checkout`, { method: 'POST', body: { request_id: requestId }, signal: billingTimeout() }),
-  billingVerify: (workspaceId: string, reference: string) => request<{ mode: 'test'; status: 'success' | 'pending'; access_until: string | null }>(`/workspaces/${encodeURIComponent(workspaceId)}/billing/verify`, { method: 'POST', body: { reference }, signal: billingTimeout() }),
+  billingCheckout: (workspaceId: string, requestId: string, channel?: 'card' | 'mobile_money') => request<{ mode: 'test'; reference: string | null; authorization_url: string | null; backend?: 'central'; pending_status?: string | null; test_pass_active?: boolean; production_entitlement?: false }>(`/workspaces/${encodeURIComponent(workspaceId)}/billing/checkout`, { method: 'POST', body: { request_id: requestId, ...(channel ? { channel } : {}) }, signal: billingTimeout() }),
+  billingVerify: (workspaceId: string, reference: string) => request<{ mode: 'test'; status: 'success' | 'pending'; access_until: string | null; backend?: 'central'; test_pass_active?: boolean; production_entitlement?: false }>(`/workspaces/${encodeURIComponent(workspaceId)}/billing/verify`, { method: 'POST', body: { reference }, signal: billingTimeout() }),
   register: (payload: { full_name: string; email: string; password: string }) => request<User>('/auth/register', { method: 'POST', body: payload }),
   login: (payload: { email: string; password: string }) => request<TokenResponse>('/auth/login', { method: 'POST', body: payload }),
   me: () => request<User>('/auth/me', { signal: billingTimeout() }),

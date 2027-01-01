@@ -36,7 +36,7 @@ jobs:
         working-directory: backend
         env:
           ZRAL_BILLING_TEST_DB_URL: postgresql+psycopg://billing_fixture:billing_fixture@127.0.0.1:5432/zral_billing_ci
-        run: pytest -q tests/test_paystack_billing.py
+        run: pytest -q tests/test_paystack_billing.py tests/test_central_billing.py
       - name: Verify additive migration on disposable PostgreSQL
         working-directory: backend
         env:

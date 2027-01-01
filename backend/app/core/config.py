@@ -19,6 +19,8 @@ class Settings(BaseSettings):
     paystack_secret_key: str = ""
     paystack_monthly_amount_minor: int = 0
     paystack_callback_url: str = ""
+    central_billing_origin: str = ""
+    central_billing_assertion_key: str = ""
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 

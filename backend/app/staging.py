@@ -33,7 +33,7 @@ def validate_private_stage() -> None:
         and db.database in {"zral_billing_stage", "zral_billing_ci"}
         and len(settings.secret_key) >= 32
         and not settings.openai_api_key and not os.getenv("GEMINI_API_KEY")
-        and settings.paystack_billing_mode in {"disabled", "test"}
+        and settings.paystack_billing_mode in {"disabled", "test", "central-test"}
         and not settings.paystack_secret_key.startswith("sk_live_")
     ):
         raise RuntimeError("Private stage requires local staging configuration, synthetic DB, and no live AI/payment credentials")
