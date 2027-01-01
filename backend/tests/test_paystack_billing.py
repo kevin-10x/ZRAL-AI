@@ -162,7 +162,7 @@ def test_owner_only_and_server_amount(sandbox):
     assert f["client"].post(f["base"] + "/checkout", json={"request_id": str(uuid4()), "amount": 1}, headers=f["owner"]).status_code == 422
     assert f["calls"] == []
     r = f["client"].get(f["base"], headers=f["owner"])
-    assert r.json() == {"enabled": True, "mode": "test", "currency": "KES", "amount_minor": 10000, "period_days": 30, "access_until": None}
+    assert r.json() == {"enabled": True, "mode": "test", "currency": "KES", "amount_minor": 10000, "period_days": 30, "access_until": None, "payments": []}
 
 
 def test_initialize_persists_and_retries_idempotently(sandbox):
@@ -265,3 +265,22 @@ def test_postgres_concurrent_duplicate_and_renewal(sandbox):
         pa, pb = db.get(BillingPayment, a), db.get(BillingPayment, b)
         assert abs(pa.access_until - pb.access_until) == timedelta(days=30)
     assert len([call for call in f["calls"] if "/verify/" in call[0]]) == 2
+
+
+def test_lost_checkout_response_recoverable_from_owner_ledger(sandbox):
+    f = sandbox
+    request_id = str(uuid4())
+    checkout = create_checkout(f, request_id)
+    status = f["client"].get(f["base"], headers=f["owner"]).json()
+    assert len(status["payments"]) == 1
+    payment = status["payments"][0]
+    assert payment["reference"] == checkout["reference"]
+    assert payment["request_id"] == request_id
+    assert payment["state"] == "unconfirmed" and payment["can_resume"] is True
+    other = f["client"].get(f["other_base"], headers=f["outsider"]).json()
+    assert other["payments"] == [] and "payer_email" not in payment and "checkout_url" not in payment
+    assert create_checkout(f, request_id) == checkout
+    assert len(f["calls"]) == 1
+    assert verify(f, checkout["reference"]).json()["status"] == "success"
+    after = f["client"].get(f["base"], headers=f["owner"]).json()["payments"][0]
+    assert after["state"] == "verified" and after["request_id"] is None and after["can_resume"] is False

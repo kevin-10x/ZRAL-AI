@@ -1,3 +1,4 @@
+import { durableStage } from '../stageConfig';
 import { useEffect, useState } from 'react';
 import { AlertTriangle, ArrowLeft, Boxes, CheckCircle2, ChevronRight, Clock3, Code2, Database, GitBranch, Layers3, Link2, LoaderCircle, Network, RefreshCw, ShieldCheck, Sparkles, TriangleAlert } from 'lucide-react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
@@ -114,7 +115,7 @@ export default function ArchitectureStudio() {
       <Link className="back-link" to={`/projects/${project.id}`}><ArrowLeft size={15} /> Back to project</Link>
       <section className="architecture-header">
         <div><div className="eyebrow"><span className="pulse-dot" /> Architecture Studio</div><h1>{project.name}</h1><p>{project.description || 'No project description yet.'}</p><div className="detail-meta"><span className={`project-status status-${project.status}`}>{project.status}</span><span>Human approval required</span></div></div>
-        <div className="architecture-header-actions"><button className="secondary-button" onClick={() => void load()} disabled={loading}><RefreshCw size={14} /> Refresh</button><button className="primary-button compact" onClick={() => void generate()} disabled={generating || !canGenerate}><Sparkles size={15} />{generating ? 'Generating...' : 'Generate architecture'}</button></div>
+        <div className="architecture-header-actions"><button className="secondary-button" onClick={() => void load()} disabled={loading}><RefreshCw size={14} /> Refresh</button><button className="primary-button compact" onClick={() => void generate()} disabled={durableStage || generating || !canGenerate}><Sparkles size={15} />{generating ? 'Generating...' : 'Generate architecture'}</button></div>
       </section>
       {generationMessage && <p className="architecture-notice"><CheckCircle2 size={15} /> {generationMessage}</p>}
       {error && <p className="form-error architecture-error"><AlertTriangle size={15} /> {error}</p>}
@@ -129,7 +130,7 @@ export default function ArchitectureStudio() {
             {detailLoading ? <LoadingState label="Loading architecture details..." /> : <ArchitectureTab architecture={architecture} tab={tab} requirements={requirements} />}
           </> : <EmptyArchitecture />}
         </section>
-        <aside className="architecture-sidebar"><VersionList architectures={architectures} selectedId={architecture?.id} onSelect={(id) => navigate(`/projects/${project.id}/architecture/${id}`)} /><DiagramPanel diagrams={diagrams} selected={selectedDiagram} canGenerate={Boolean(canGenerate && architecture)} onSelect={(diagram) => void openDiagram(diagram)} onGenerate={generateDiagram} /></aside>
+        <aside className="architecture-sidebar"><VersionList architectures={architectures} selectedId={architecture?.id} onSelect={(id) => navigate(`/projects/${project.id}/architecture/${id}`)} /><DiagramPanel diagrams={diagrams} selected={selectedDiagram} canGenerate={Boolean(!durableStage && canGenerate && architecture)} onSelect={(diagram) => void openDiagram(diagram)} onGenerate={generateDiagram} /></aside>
       </div>
     </main>
   </Shell>;

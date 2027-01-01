@@ -5,12 +5,13 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.database import get_db
 from app.dependencies.auth import require_workspace_role
-from app.models.entities import WorkspaceMember, WorkspaceRole
+from app.models.entities import BillingPayment, WorkspaceMember, WorkspaceRole
 from app.services import paystack_billing as billing
 
 router = APIRouter(tags=["sandbox billing"])
@@ -42,11 +43,29 @@ class VerifyRequest(BaseModel):
 
 @router.get("/workspaces/{workspace_id}/billing")
 def status(_: Annotated[None, Depends(configured)], member: Owner, db: BillingDB) -> dict:
+    payments = db.scalars(
+        select(BillingPayment).where(BillingPayment.workspace_id == member.workspace_id)
+        .order_by(BillingPayment.created_at.desc(), BillingPayment.reference.desc()).limit(10)
+    ).all()
     return {
         "enabled": True, "mode": "test", "currency": "KES",
         "amount_minor": settings.paystack_monthly_amount_minor,
         "period_days": billing.PERIOD_DAYS,
         "access_until": billing.latest_access(db, member.workspace_id),
+        "payments": [
+            {
+                "reference": payment.reference,
+                "state": "verified" if payment.paid_at else "unconfirmed",
+                "amount_minor": payment.amount_minor,
+                "created_at": billing.utc(payment.created_at),
+                "access_until": billing.utc(payment.access_until),
+                "can_resume": not payment.paid_at and payment.payer_email == member.user.email
+                    and billing.is_checkout_url(payment.checkout_url),
+                # Only the original payer may resume using their idempotency request.
+                "request_id": payment.request_id if payment.payer_email == member.user.email and not payment.paid_at else None,
+            }
+            for payment in payments
+        ],
     }
 
 

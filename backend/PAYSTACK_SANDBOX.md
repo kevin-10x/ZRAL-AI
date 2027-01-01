@@ -29,3 +29,36 @@ Official references:
 - https://support.paystack.com/en/articles/2128322 (M-PESA cannot be auto-renewed)
 
 No real provider calls or customer data are used by the tests.
+
+
+## Durable private local staging (no hosted resources)
+
+Use a dedicated **local** PostgreSQL database named `zral_billing_stage` with a local password protected role. Never use a customer or production database. The existing Node preview is unchanged. The staging entrypoint rejects non-loopback requests, non-local database configuration, unknown/missing migration, live payment keys, configured AI providers, and ordinary (non-staging) frontend builds. It is not a public deploy target.
+
+From repository root:
+
+```sh
+npm install --no-audit --no-fund
+VITE_DURABLE_STAGE=true VITE_API_BASE_URL=/api/v1 npm run build
+cd backend
+python -m venv .venv
+. .venv/bin/activate
+pip install -r requirements.txt
+# Set your isolated local DATABASE_URL and strong unique SECRET_KEY securely.
+export APP_ENV=billing-test
+export API_V1_PREFIX=/api/v1
+export PAYSTACK_BILLING_MODE=disabled
+export PAYSTACK_SECRET_KEY=
+export OPENAI_API_KEY=
+export GEMINI_API_KEY=
+alembic upgrade head
+uvicorn app.staging:create_app --factory --host 127.0.0.1 --port 8765 --no-proxy-headers
+```
+
+Open `http://127.0.0.1:8765` on that same computer. Register fictional accounts only, create a workspace and project, save version snapshots, inspect the existing engineering studio pages, and open Workspaces → Billing. With no test key, the billing page must remain disabled. No test secret or real amount is configured by this patch. Hosted checkout, shared webhook routing, actual merchant test channel capabilities and the deployment/authentication of a private HTTPS sandbox remain separate prerequisites.
+
+For reproducible synthetic checkout verification on a *disposable* local PostgreSQL database, migrate `zral_billing_stage` or the CI-only `zral_billing_ci`, build the stage frontend as above, install Playwright, and use `ZRAL_STAGE_DB_URL` (only that local synthetic database) when invoking `python -u tests/stage_ui_smoke.py`. Install an official Playwright headless shell or set `ZRAL_STAGE_CHROMIUM` to an installed Chromium executable. The runner spawns and stops a private UI server and uses an explicitly isolated fixture provider; it never makes a Paystack or AI provider request. The fixture is not an application deployment target.
+
+The actual React UI and FastAPI app cover account/workspace/project/version persistence. Stage-only capability flags hide the Node demo-only services, export and five engineering studios not yet backed by this durable API. Live AI generation and production billing/entitlement enforcement are disabled. Requirements, architecture, UML and UI/UX pages retain their existing durable records and viewing routes; complete feature-parity validation is still required before a public release.
+
+Mobile billing uses KES and East Africa Time. Owner-only recent payment history contains test references but no card data, payer email or checkout URLs. If the network response disappears, the original request ID is retained in the owner's session, and the same checkout can be retried or selected from the owner ledger. A pending result never grants access; only server verification can confirm an exact test-domain payment. The UI makes no automatic renewals and requires explicit acknowledgement before creating a different checkout while an earlier test intent remains unresolved.

@@ -154,18 +154,23 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   return response.json() as Promise<T>;
 }
 
+export type BillingPayment = {
+  reference: string; state: 'verified' | 'unconfirmed'; amount_minor: number; created_at: string;
+  access_until: string | null; can_resume: boolean; request_id: string | null;
+};
 export type BillingStatus = {
-  enabled: boolean; mode: 'test'; currency: 'KES'; amount_minor: number; period_days: number; access_until: string | null;
+  enabled: boolean; mode: 'test'; currency: 'KES'; amount_minor: number; period_days: number; access_until: string | null; payments: BillingPayment[];
 }
+const billingTimeout = () => AbortSignal.timeout(12000);
 export const api = {
-  billing: (workspaceId: string) => request<BillingStatus>(`/workspaces/${encodeURIComponent(workspaceId)}/billing`),
-  billingCheckout: (workspaceId: string, requestId: string) => request<{ mode: 'test'; reference: string; authorization_url: string }>(`/workspaces/${encodeURIComponent(workspaceId)}/billing/checkout`, { method: 'POST', body: { request_id: requestId } }),
-  billingVerify: (workspaceId: string, reference: string) => request<{ mode: 'test'; status: 'success' | 'pending'; access_until: string | null }>(`/workspaces/${encodeURIComponent(workspaceId)}/billing/verify`, { method: 'POST', body: { reference } }),
+  billing: (workspaceId: string) => request<BillingStatus>(`/workspaces/${encodeURIComponent(workspaceId)}/billing`, { signal: billingTimeout() }),
+  billingCheckout: (workspaceId: string, requestId: string) => request<{ mode: 'test'; reference: string; authorization_url: string }>(`/workspaces/${encodeURIComponent(workspaceId)}/billing/checkout`, { method: 'POST', body: { request_id: requestId }, signal: billingTimeout() }),
+  billingVerify: (workspaceId: string, reference: string) => request<{ mode: 'test'; status: 'success' | 'pending'; access_until: string | null }>(`/workspaces/${encodeURIComponent(workspaceId)}/billing/verify`, { method: 'POST', body: { reference }, signal: billingTimeout() }),
   register: (payload: { full_name: string; email: string; password: string }) => request<User>('/auth/register', { method: 'POST', body: payload }),
   login: (payload: { email: string; password: string }) => request<TokenResponse>('/auth/login', { method: 'POST', body: payload }),
-  me: () => request<User>('/auth/me'),
+  me: () => request<User>('/auth/me', { signal: billingTimeout() }),
   logout: () => request<{ message: string }>('/auth/logout', { method: 'POST' }),
-  workspaces: () => request<Workspace[]>('/workspaces'),
+  workspaces: () => request<Workspace[]>('/workspaces', { signal: billingTimeout() }),
   createWorkspace: (payload: { name: string; description?: string; workspace_type: 'personal' | 'team' }) => request<Workspace>('/workspaces', { method: 'POST', body: payload }),
   projects: (params: { workspace_id?: string; status?: ProjectStatus; project_type?: string; search?: string; page?: number; page_size?: number; limit?: number; offset?: number } = {}) => {
     const query = new URLSearchParams();
