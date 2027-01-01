@@ -15,6 +15,13 @@ class Settings(BaseSettings):
     openai_api_key: str = ""
     openai_model: str = "gpt-4o-mini"
     openai_timeout_seconds: float = 60.0
+    paystack_billing_mode: str = "disabled"
+    paystack_secret_key: str = ""
+    paystack_monthly_amount_minor: int = 0
+    paystack_callback_url: str = ""
+    central_billing_origin: str = ""
+    central_billing_assertion_key: str = ""
+    central_popup_test_enabled: bool = False
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 

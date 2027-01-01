@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.agents.requirements_agent import RequirementsAgent
 from app.core.database import get_db
+from app.core.config import settings
 from app.dependencies.auth import get_current_user
 from app.dependencies.project import get_project_access
 from app.models.entities import Requirement, User, WorkspaceRole
@@ -22,6 +23,17 @@ from app.services.uiux_service import (
 
 router = APIRouter(prefix="/ai", tags=["AI"])
 logger = logging.getLogger(__name__)
+
+
+@router.get("/status")
+def provider_status(_: Annotated[User, Depends(get_current_user)]) -> dict:
+    """Report actual configuration rather than showing speculative AI readiness."""
+    return {
+        "provider": "openai",
+        "configured": bool(settings.openai_api_key),
+        "model": settings.openai_model if settings.openai_api_key else "Offline",
+    }
+
 
 
 @router.post("/requirements/generate", response_model=RequirementsGenerationResponse, status_code=status.HTTP_201_CREATED)

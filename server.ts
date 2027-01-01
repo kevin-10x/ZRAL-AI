@@ -1144,6 +1144,17 @@ api.post('/auth/logout', requireAuth, (_req, res) => {
   res.json({ message: 'Logout acknowledged; dispose of the bearer token on the client' });
 });
 
+// The deployed Node demo has ephemeral identity and workspace state. Never take
+// payments here, even when a test/live key is accidentally provided.
+const billingDisabled = (_req: Request, res: Response) => {
+  res.status(503).json({ detail: 'Sandbox billing is disabled; isolated PostgreSQL staging is required' });
+};
+api.get('/workspaces/:workspaceId/billing', requireAuth, billingDisabled);
+api.post('/workspaces/:workspaceId/billing/checkout', requireAuth, billingDisabled);
+api.post('/workspaces/:workspaceId/billing/resume', requireAuth, billingDisabled);
+api.post('/workspaces/:workspaceId/billing/verify', requireAuth, billingDisabled);
+api.post('/billing/paystack/webhook', billingDisabled);
+
 // Workspace routes
 api.get('/workspaces', requireAuth, (req: AuthedRequest, res) => {
   const userId = req.currentUser!.id;

@@ -162,3 +162,14 @@
 .status-badge-warning{background:#332914;color:#f4c56a}
 .status-badge-failed,.status-badge-invalid{background:#361924;color:#f18896}
 @media (max-width:960px){.services-grid,.dashboard-services-strip{grid-template-columns:1fr}.studio-two-col{grid-template-columns:1fr}.metric-row{grid-template-columns:repeat(2,minmax(0,1fr))}}
+
+/* Lightweight mobile-ready sandbox billing; no new assets or dependencies. */
+.billing-main { max-width: 760px; }
+.billing-main .auth-form { margin-top: 18px; }
+.billing-main .auth-form button { min-height: 44px; }
+.billing-main .auth-form p { overflow-wrap: anywhere; }
+.billing-history { margin-top: 24px; }
+.billing-record { padding: 14px 0; border-bottom: 1px solid rgba(160,180,220,.18); }
+.billing-record p { margin: 6px 0; }
+.billing-record code { display: block; overflow-wrap: anywhere; margin-bottom: 10px; }
+.stage-notice { background: #142e49; color: #d5ebff; padding: 9px 12px; font-size: 12px; text-align: center; overflow-wrap: anywhere; }

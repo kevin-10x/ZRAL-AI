@@ -7,7 +7,14 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig({
   root: __dirname,
-  plugins: [react()],
+  plugins: [react(), {
+    name: 'durable-stage-marker',
+    transformIndexHtml(html) {
+      return process.env.VITE_DURABLE_STAGE === 'true'
+        ? html.replace('</head>', '<meta name="zral-durable-stage" content="true" /></head>')
+        : html;
+    },
+  }],
   css: {
     postcss: path.resolve(__dirname, 'postcss.config.js'),
   },

@@ -1,0 +1,73 @@
+name: Paystack sandbox tests
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'backend/**'
+      - 'frontend/**'
+      - 'package.json'
+      - '.github/workflows/paystack-sandbox.yml'
+permissions:
+  contents: read
+jobs:
+  sandbox:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: billing_fixture
+          POSTGRES_PASSWORD: billing_fixture
+          POSTGRES_DB: zral_billing_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U billing_fixture -d zral_billing_ci"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r backend/requirements.txt httpx
+      - name: Test billing API and PostgreSQL concurrency
+        working-directory: backend
+        env:
+          ZRAL_BILLING_TEST_DB_URL: postgresql+psycopg://billing_fixture:billing_fixture@127.0.0.1:5432/zral_billing_ci
+        run: pytest -q tests/test_paystack_billing.py tests/test_central_billing.py
+      - name: Verify additive migration on disposable PostgreSQL
+        working-directory: backend
+        env:
+          DATABASE_URL: postgresql+psycopg://billing_fixture:billing_fixture@127.0.0.1:5432/zral_billing_ci
+        run: |
+          alembic upgrade head
+          alembic current
+          alembic downgrade 0008_user_flows
+          alembic upgrade head
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build real private staging frontend
+        env:
+          VITE_DURABLE_STAGE: 'true'
+          VITE_API_BASE_URL: /api/v1
+        run: |
+          npm install --no-audit --no-fund
+          npm run build
+      - name: Test private browser staging and low-connectivity recovery
+        working-directory: backend
+        env:
+          ZRAL_STAGE_DB_URL: postgresql+psycopg://billing_fixture:billing_fixture@127.0.0.1:5432/zral_billing_ci
+        run: |
+          python -m pip install playwright
+          if command -v google-chrome >/dev/null; then
+            export ZRAL_STAGE_CHROMIUM="$(command -v google-chrome)"
+          else
+            python -m playwright install --with-deps chromium --only-shell
+          fi
+          python -u tests/stage_ui_smoke.py
+      - name: Run existing backend regression suite
+        working-directory: backend
+        run: pytest -q
