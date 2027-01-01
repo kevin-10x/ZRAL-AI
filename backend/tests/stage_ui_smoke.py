@@ -87,7 +87,7 @@ def main():
             "DATABASE_URL": DB_URL, "SECRET_KEY": "synthetic-private-stage-signing-secret-stable-only-test",
             "PAYSTACK_BILLING_MODE": "test", "PAYSTACK_SECRET_KEY": "sk_test_synthetic_ui_fixture_never_real",
             "PAYSTACK_MONTHLY_AMOUNT_MINOR": "10000", "PAYSTACK_CALLBACK_URL": "https://staging.example.test/billing",
-            "OPENAI_API_KEY": "", "GEMINI_API_KEY": "",
+            "OPENAI_API_KEY": "", "GEMINI_API_KEY": "", "CENTRAL_POPUP_TEST_ENABLED": "false",
             "ZRAL_STAGE_UI_FIXTURE": "1", "ZRAL_STAGE_FIXTURE_CONTROL": str(control), "ZRAL_STAGE_FIXTURE_AUDIT": str(audit),
         }
         if CENTRAL:
@@ -95,7 +95,7 @@ def main():
                 "PAYSTACK_BILLING_MODE": "central-test", "PAYSTACK_SECRET_KEY": "",
                 "PAYSTACK_MONTHLY_AMOUNT_MINOR": "0", "PAYSTACK_CALLBACK_URL": "",
                 "CENTRAL_BILLING_ORIGIN": "https://billing.example.test",
-                "CENTRAL_BILLING_ASSERTION_KEY": "Z"*43,
+                "CENTRAL_BILLING_ASSERTION_KEY": "Z"*43, "CENTRAL_POPUP_TEST_ENABLED": "true",
                 "ZRAL_STAGE_CENTRAL_DATABASE": str(Path(directory)/"central.sqlite"),
             })
         email = "fixture-" + uuid4().hex[:10] + "@example.org"
@@ -111,12 +111,28 @@ def main():
                 context = browser.new_context(viewport={"width": 360, "height": 800}, device_scale_factor=1)
                 page = context.new_page()
                 provider_nav = []
+                sdk_requests = []
+                block_sdk = [False]
                 blocked = []
 
                 def route_all(route):
                     target = urlsplit(route.request.url)
                     if target.hostname == "127.0.0.1" and target.port == port:
                         route.continue_()
+                    elif CENTRAL and target.scheme == "https" and target.hostname == "js.paystack.co" and target.path == "/v2/inline.js":
+                        sdk_requests.append(target.path)
+                        if block_sdk[0]:
+                            route.abort("connectionreset")
+                        else:
+                            # Fixture SDK never contacts Paystack and never stores the capability.
+                            # Deliberately claim browser success; app must still verify server-side.
+                            route.fulfill(status=200, content_type="application/javascript", body="""
+                              window.PaystackPop=class {resumeTransaction(code) {
+                                if(arguments.length!==1 || typeof code!=='string' || !code.startsWith('fixturePopup')) throw Error('Invalid fixture call');
+                                window.__fixturePopupCount=(window.__fixturePopupCount||0)+1;
+                                return Promise.resolve({status:'success',reference:'forged-ui-result'});
+                              }};
+                            """)
                     elif target.hostname == "checkout.paystack.com" and target.path.startswith(("/fixture-zral-","/fixture-hzb-test-")):
                         provider_nav.append(target.path)
                         route.fulfill(status=200, content_type="text/html", body="<h1>Intercepted synthetic checkout; no provider call</h1>")
@@ -125,7 +141,8 @@ def main():
                         route.abort()
 
                 page.route("**/*", route_all)
-                page.goto(base + "/register")
+                register_doc = page.goto(base + "/register")
+                assert "js.paystack.co" not in register_doc.headers["content-security-policy"]
                 expect(page.get_by_text("PRIVATE STAGING", exact=False)).to_be_visible()
                 page.get_by_label("Full name").fill("Synthetic Owner")
                 page.get_by_label("Work email").fill(email)
@@ -167,7 +184,11 @@ def main():
                 expect(page.get_by_text("Fixture Nairobi Workspace", exact=True)).to_be_visible()
                 print("PASS low-connectivity sign-in recovery")
 
-                page.goto(base + "/billing?" + urlencode({"workspace_id": workspace_id}))
+                billing_doc = page.goto(base + "/billing?" + urlencode({"workspace_id": workspace_id}))
+                if CENTRAL:
+                    csp=billing_doc.headers["content-security-policy"]
+                    assert "https://js.paystack.co/v2/inline.js" in csp and "api.paystack.co" not in csp
+                    assert not sdk_requests
                 expect(page.get_by_text("Test price:", exact=False)).to_be_visible()
                 expect(page.get_by_text("No verified sandbox payment", exact=False)).to_be_visible()
                 assert ("500.00" if CENTRAL else "100.00") in page.get_by_text("Test price:", exact=False).text_content()
@@ -180,19 +201,38 @@ def main():
                     route.abort("connectionreset")
                 checkout_glob = "**/api/v1/workspaces/*/billing/checkout"
                 page.route(checkout_glob, lose_response)
-                page.get_by_role("button", name="Open Paystack test checkout").click()
+                preparation = "Prepare test checkout" if CENTRAL else "Open Paystack test checkout"
+                page.get_by_role("button", name=preparation).click()
                 expect(page.get_by_text("Checkout not confirmed", exact=False)).to_be_visible()
                 page.unroute(checkout_glob)
                 page.reload()
                 expect(page.get_by_text("Unconfirmed", exact=False).first).to_be_visible()
-                retry_label = "Resume existing test checkout" if CENTRAL else "Retry same test checkout"
+                retry_label = "Open secure Paystack Popup (test)" if CENTRAL else "Retry same test checkout"
                 expect(page.get_by_role("button", name=retry_label)).to_be_visible()
                 response_status, billing = api(f"/workspaces/{workspace_id}/billing", token=token)
                 assert response_status == 200 and len(billing["payments"]) == 1
                 ref = billing["payments"][0]["reference"]
-                page.get_by_role("button", name=retry_label).click()
+                if CENTRAL:
+                    assert not sdk_requests, "SDK must not load on preparation or status"
+                    page.get_by_role("button", name=retry_label).click()
+                    expect(page.get_by_text("No payment is confirmed yet.", exact=False)).to_be_visible()
+                    page.wait_for_function("window.__fixturePopupCount===1")
+                    assert page.evaluate("window.__fixturePopupCount")==1 and len(sdk_requests)==1 and not provider_nav
+                    assert api(f"/workspaces/{workspace_id}/billing", token=token)[1]["access_until"] is None
+                    assert audit.read_text().splitlines().count("initialize")==1
+                    assert "fixturePopup" not in page.evaluate("JSON.stringify({...sessionStorage})")
+                    assert "fixturePopup" not in page.evaluate("JSON.stringify({...localStorage})")
+                    assert "fixturePopup" not in page.locator("body").inner_text() and "fixturePopup" not in page.url
+                    # Explicit same-reference hosted fallback following fictional Popup closure.
+                    page.once("dialog", lambda dialog:dialog.accept())
+                    page.get_by_role("button", name="Open hosted checkout fallback (same reference)").click()
+                else:
+                    page.get_by_role("button", name=retry_label).click()
                 expect(page.get_by_text("Intercepted synthetic checkout", exact=False)).to_be_visible()
                 assert len(provider_nav) == 1 and audit.read_text().splitlines().count("initialize") == 1
+                if CENTRAL:
+                    assert provider_nav[0]=="/fixture-"+ref
+                    print("PASS explicit provider Popup one-argument resume, browser result untrusted, no capability storage, same-reference hosted fallback")
                 # Callback is locally simulated; no navigation to Paystack actually reached the network.
                 page.goto(base + "/billing?" + urlencode({"workspace_id": workspace_id, "reference": ref}))
                 expect(page.get_by_role("button", name="Verify test payment")).to_be_enabled()
@@ -212,7 +252,28 @@ def main():
                 print("PASS KES mobile billing, response-loss idempotency, callback pending and verified states, concurrent replay")
                 if CENTRAL:
                     expect(page.get_by_text("Verified test pass active.", exact=False)).to_be_visible()
-                    expect(page.get_by_role("button", name="Open Paystack test checkout")).to_be_disabled()
+                    expect(page.get_by_role("button", name="Prepare test checkout")).to_be_disabled()
+                    # A second workspace has an unavailable SDK after preparation,
+                    # and can explicitly use the same hosted reference.
+                    _, sdk_workspace=api("/workspaces","POST",{"name":"Unavailable Popup fixture","workspace_type":"team"},token)
+                    sdk_id=sdk_workspace["id"]
+                    control.write_text('{"state":"pending"}')
+                    block_sdk[0]=True
+                    page.goto(base+"/billing?"+urlencode({"workspace_id":sdk_id}))
+                    expect(page.get_by_role("button",name="Prepare test checkout")).to_be_enabled()
+                    page.get_by_role("button",name="Prepare test checkout").click()
+                    expect(page.get_by_role("button",name=retry_label)).to_be_enabled()
+                    sdk_ref=api(f"/workspaces/{sdk_id}/billing",token=token)[1]["payments"][0]["reference"]
+                    page.get_by_role("button",name=retry_label).click()
+                    expect(page.get_by_text("Secure checkout unavailable",exact=False)).to_be_visible()
+                    assert len(provider_nav)==1
+                    page.once("dialog",lambda dialog:dialog.accept())
+                    page.get_by_role("button",name="Open hosted checkout fallback (same reference)").click()
+                    expect(page.get_by_text("Intercepted synthetic checkout",exact=False)).to_be_visible()
+                    assert provider_nav[-1]=="/fixture-"+sdk_ref
+                    assert audit.read_text().splitlines().count("initialize")==2
+                    block_sdk[0]=False
+                    print("PASS unavailable SDK fails safely and explicit same-reference redirect recovers without another initialize")
                     # A distinct fictional workspace experiences an uncertain provider response.
                     _, uncertain_workspace = api("/workspaces", "POST", {"name":"Uncertain central fixture","workspace_type":"team"}, token)
                     uncertain_id = uncertain_workspace["id"]
@@ -220,14 +281,15 @@ def main():
                     page.goto(base + "/billing?" + urlencode({"workspace_id":uncertain_id}))
                     expect(page.get_by_label("Test payment channel")).to_be_enabled()
                     page.get_by_label("Test payment channel").select_option("card")
-                    page.get_by_role("button", name="Open Paystack test checkout").click()
+                    page.get_by_role("button", name="Prepare test checkout").click()
                     expect(page.get_by_text("Checkout not confirmed", exact=False)).to_be_visible()
                     page.get_by_role("button", name="Refresh status").click()
                     expect(page.get_by_text("Checkout response uncertain.", exact=False)).to_be_visible()
-                    expect(page.get_by_role("button", name="Resume existing test checkout")).to_be_disabled()
+                    expect(page.get_by_role("button", name="Retry same test preparation")).to_be_disabled()
+                    assert page.get_by_role("button", name=retry_label).count()==0
                     expect(page.get_by_label("Checkout reference")).to_have_value(__import__("re").compile(r"^hzb-test-"))
                     assert api(f"/workspaces/{uncertain_id}/billing", token=token)[1]["access_until"] is None
-                    assert audit.read_text().splitlines().count("initialize")==2
+                    assert audit.read_text().splitlines().count("initialize")==3
                     control.write_text('{"state":"success","loseInitialize":false}')
                     print("PASS central manual renewal active guard, card selection and irreconcilable checkout recovery")
 
@@ -251,7 +313,7 @@ def main():
                 assert not blocked, f"Unexpected external resource attempts: {blocked!r}"
                 print("PASS restart persistence (session, workspace, project, snapshot, billing ledger), zero external requests")
                 stop(process)
-                disabled_env = {**env, "PAYSTACK_BILLING_MODE": "disabled", "PAYSTACK_SECRET_KEY": "", "ZRAL_STAGE_UI_FIXTURE": "", "CENTRAL_BILLING_ORIGIN": "", "CENTRAL_BILLING_ASSERTION_KEY": ""}
+                disabled_env = {**env, "PAYSTACK_BILLING_MODE": "disabled", "PAYSTACK_SECRET_KEY": "", "ZRAL_STAGE_UI_FIXTURE": "", "CENTRAL_BILLING_ORIGIN": "", "CENTRAL_BILLING_ASSERTION_KEY": "", "CENTRAL_POPUP_TEST_ENABLED":"false"}
                 process = start(disabled_env, log, fixture=False)
                 page.goto(base + "/billing?" + urlencode({"workspace_id":workspace_id}))
                 expect(page.get_by_text("Sandbox billing is disabled", exact=False)).to_be_visible()

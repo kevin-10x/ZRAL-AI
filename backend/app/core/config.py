@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     paystack_callback_url: str = ""
     central_billing_origin: str = ""
     central_billing_assertion_key: str = ""
+    central_popup_test_enabled: bool = False
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 

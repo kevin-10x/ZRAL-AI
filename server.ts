@@ -1151,6 +1151,7 @@ const billingDisabled = (_req: Request, res: Response) => {
 };
 api.get('/workspaces/:workspaceId/billing', requireAuth, billingDisabled);
 api.post('/workspaces/:workspaceId/billing/checkout', requireAuth, billingDisabled);
+api.post('/workspaces/:workspaceId/billing/resume', requireAuth, billingDisabled);
 api.post('/workspaces/:workspaceId/billing/verify', requireAuth, billingDisabled);
 api.post('/billing/paystack/webhook', billingDisabled);
 

@@ -80,3 +80,59 @@ The central mobile UI keeps the request ID and channel in a **separate** central
 CI runs the Zral real auth/owner/DB routes against a deterministic central wire-contract fixture. To independently exercise the exact shared central Worker source (rather than this Python fixture), use an authorized local checkout of Hauzral Central Billing and set `ZRAL_CENTRAL_REPO` to that checkout for `pytest -q tests/test_central_billing.py`. With the same isolated PostgreSQL and Chromium prerequisites described above, set `ZRAL_CENTRAL_REPO` and `ZRAL_CENTRAL_STAGE_FIXTURE=1` for `python -u tests/stage_ui_smoke.py`. The optional bridge imports the actual Worker handler, uses its own migration against disposable SQLite, injects synthetic provider responses and blocks actual external calls. It does not stand in for Cloudflare D1 runtime validation or actual Paystack account checkout. Direct and central stage browser tests can be run separately, with no mode/ledger sharing.
 
 External sandbox rollout remains blocked on reviewed and explicitly approved private central HTTPS/D1 deployment, dedicated server assertion keys, securely configured Paystack test secret and single central signed test webhook (never per-app), actual Paystack synthetic channel/checkout/verify test, and independent private hosted stage verification. Production rollout still needs separate live-mode central release and reviewed server-side product entitlements, security, account activation and operational support; no live key, paid resource or public app change is part of this draft.
+
+## Secure Paystack Popup — central sandbox only
+
+Private central billing uses the shared **central billing v0.2.0** Popup contract (reviewed local source revision
+`8504408704fee24efbccb28bae8b2222d568018d`). Existing direct sandbox remains a separate legacy test exercise;
+its explicit hosted navigation is not a production checkout. The current public Node demo refuses the new
+resume route as well as all other billing routes.
+
+The shared central service stores only an encrypted, provider-issued access code using its additive
+`0002_popup_access.sql` migration, and releases it or the hosted checkout URL only for the exact initiating
+signed actor and payer, account and product. The Zral adapter requires the new ownership/capability flags
+and rejects malformed or secret-shaped codes (including sk_, pk_, and whsec_ prefixes), inconsistent
+ownership, unsafe URLs, or any non-test/production-entitlement response. Other authenticated owners of the
+same workspace may see and independently verify the reference, but cannot receive either checkout capability.
+
+- Zral status and checkout preparation expose only non-secret reference/status and rendering flags. No code
+  or hosted URL is returned from central-mode preparation.
+- After preparation, the user must explicitly choose **Open secure Paystack Popup (test)** or an explicitly
+  confirmed **Open hosted checkout fallback (same reference)**. A fresh authenticated
+  `POST /api/v1/workspaces/{workspace_id}/billing/resume` accepts only a validated pending reference and
+  one enumerated flow (popup/redirect), reads central status with the current owner assertion, and returns
+  only that one capability. It never initializes another transaction. Response is no-store/no-referrer.
+- `CENTRAL_POPUP_TEST_ENABLED=false` is the default. An independently authorized private test may enable
+  `CENTRAL_POPUP_TEST_ENABLED=true` only in central-test mode. Direct mode refuses this flag. The central
+  Worker also needs its own approved test Popup feature flag, distinct encryption secret, migrated isolated
+  D1 and server keys; none are provisioned by the Zral patch.
+- The staging billing document alone may dynamically load the official
+  `https://js.paystack.co/v2/inline.js` on a user's Popup click. The provider frame allowlist is restricted
+  to exact documented hosted/3DS origins `https://checkout.paystack.com` and `https://standard.paystack.co`.
+  There are no wildcard hosts, unsafe script directives, inline card forms, or direct browser calls to
+  Paystack's payment API. Navigation from the workspace/login to the billing document reloads the document
+  so its restricted per-document policy applies. Actual provider SDK support and required exact origins
+  must be checked in a separately approved isolated HTTPS Paystack sandbox; blocked scripts or frames fail
+  closed. Do not broaden CSP to fix a failure without validating official required origins.
+- The Popup invokes only the documented one-argument `new PaystackPop().resumeTransaction(accessCode)`.
+  Its completion, error, close and return/callback are untrusted UI hints. The user clicks **Verify test
+  payment** using the stored reference; only the central service's server-side verification/webhook can
+  record a synthetic 30-day pass. An uncertain initialization has no eligible capability and is never
+  reinitialized; recover status or ask the operator to reconcile. No automatic debit, renewal or
+  production entitlement.
+- Any OTP, PIN, card details, M-Pesa authorization or bank 3DS must be entered only in Paystack's/bank's own
+  interface, never Hauzral. The access code exists only briefly in the authorized resume response and
+  invocation, not in browser state/storage/URL/DOM/logs; the idempotency UUID/channel remain the only
+  retry values in session storage. No real access code or provider-secret is used by fixture tests.
+
+The optional exact Worker browser smoke now requires the v0.2.0 central checkout (both central migrations).
+It intercepts the official SDK request before networking, returns a fake SDK that makes a forged browser
+success claim, checks no access until server verification, confirms no access-code leakage/storage, tests
+unavailable SDK and user-click same-reference fallback, and checks actor ownership/both payment channels.
+Actual provider checkout, external SDK, HTTPS/D1 environment, OTP/PIN/3DS flows and account credentials
+remain deliberately untested. No PCI-sensitive collection or live charge path is added.
+
+Official references:
+- https://paystack.com/docs/v2/ke/payments/online/checkout/popup
+- https://paystack.com/docs/v2/ke/developer-tools/inline-js
+- https://paystack.com/docs/guides/using_the_paystack_checkout_in_a_mobile_webview/

@@ -43,7 +43,7 @@ def validate_settings(settings: Settings) -> None:
     if not (
         settings.app_env == "billing-test"
         and settings.paystack_billing_mode == "test"
-        and not settings.central_billing_origin and not settings.central_billing_assertion_key
+        and not settings.central_billing_origin and not settings.central_billing_assertion_key and not settings.central_popup_test_enabled
         and settings.paystack_secret_key.startswith("sk_test_")
         and len(settings.paystack_secret_key) > 20
         and settings.database_url.startswith("postgresql")

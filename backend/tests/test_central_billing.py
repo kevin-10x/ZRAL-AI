@@ -18,7 +18,7 @@ import pytest
 from sqlalchemy import select
 
 from app.core.config import settings
-from app.models.entities import BillingPayment, User
+from app.models.entities import BillingPayment, User, WorkspaceMember, WorkspaceRole
 from app.services import central_billing as central
 from tests.test_paystack_billing import sandbox  # existing synthetic auth + durable session fixture
 
@@ -32,6 +32,7 @@ def central_stage(sandbox, tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "paystack_callback_url", "")
     monkeypatch.setattr(settings, "central_billing_origin", "https://billing.example.test")
     monkeypatch.setattr(settings, "central_billing_assertion_key", "Z" * 43)
+    monkeypatch.setattr(settings, "central_popup_test_enabled", True)
     datafile, audit, control = (tmp_path / name for name in ("central.sqlite", "audit.txt", "control.json"))
     control.write_text('{"state":"pending","loseInitialize":false}')
     calls = []
@@ -40,16 +41,19 @@ def central_stage(sandbox, tmp_path, monkeypatch):
         repo = str(Path(repo).resolve())
         assert (Path(repo) / "src/worker.mjs").is_file()
 
-    def fake_status(account):
+    def fake_status(account, claims):
         with sqlite3.connect(datafile) as db:
-            row = db.execute("SELECT ref, idem, channel, url, state, verified_at, expiry FROM intents WHERE account=?", (account,)).fetchone()
+            row = db.execute("SELECT ref, idem, channel, url, state, verified_at, expiry, actor, email, code FROM intents WHERE account=?", (account,)).fetchone()
         expiry = row[6] if row and row[4] == "verified" else None
         pending = None
         receipt = None
         if row:
             if row[4] == "open":
+                owner = row[7] == claims["sub"] and row[8] == claims["email"]
+                code = row[9] if owner and row[3] else None
                 pending = {"reference":row[0],"amountMinor":50000,"currency":"KES","channel":row[2],
-                    "checkoutUrl":row[3],"status":"awaiting-verification" if row[3] else "initialization-uncertain"}
+                    "checkoutUrl":row[3] if owner else None,"accessCode":code,"ownerMayResume":owner,
+                    "popupAvailable":bool(code),"status":"awaiting-verification" if row[3] else "initialization-uncertain"}
             else:
                 receipt = {"reference":row[0],"amountMinor":50000,"currency":"KES","channel":row[2],
                     "verifiedAt":row[5]}
@@ -59,7 +63,7 @@ def central_stage(sandbox, tmp_path, monkeypatch):
 
     if not repo:
         with sqlite3.connect(datafile) as db:
-            db.execute("CREATE TABLE intents(account TEXT PRIMARY KEY,ref TEXT UNIQUE,idem TEXT,channel TEXT,url TEXT,state TEXT,verified_at TEXT,expiry TEXT)")
+            db.execute("CREATE TABLE intents(account TEXT PRIMARY KEY,ref TEXT UNIQUE,idem TEXT,channel TEXT,url TEXT,state TEXT,verified_at TEXT,expiry TEXT,actor TEXT,email TEXT,code TEXT)")
 
     def transport(url, token, payload):
         claims = jwt.decode(token, "Z"*43, algorithms=["HS256"], audience=central.AUDIENCE)
@@ -81,7 +85,7 @@ def central_stage(sandbox, tmp_path, monkeypatch):
             result = json.loads(process.stdout)
             return result["status"], result["body"]
         account = claims["tenant"]
-        if action == "status": return 200,fake_status(account)
+        if action == "status": return 200,fake_status(account,claims)
         if action == "checkout":
             c=json.loads(control.read_text())
             with sqlite3.connect(datafile) as db:
@@ -90,10 +94,11 @@ def central_stage(sandbox, tmp_path, monkeypatch):
                 if not row:
                     ref="hzb-test-"+str(uuid4())
                     url=None if c.get("loseInitialize") else "https://checkout.paystack.com/fixture-"+ref
-                    db.execute("INSERT INTO intents(account,ref,idem,channel,url,state) VALUES(?,?,?,?,?,'open')",(account,ref,payload["idempotencyKey"],payload["channel"],url))
+                    code = "fixturePopup"+ref.replace("-","") if url and not c.get("noCode") and not c.get("invalidCode") else None
+                    db.execute("INSERT INTO intents(account,ref,idem,channel,url,state,actor,email,code) VALUES(?,?,?,?,?,'open',?,?,?)",(account,ref,payload["idempotencyKey"],payload["channel"],url,claims["sub"],claims["email"],code))
                     with audit.open("a") as stream:stream.write("initialize\n")
                     if not url:return 502,{}
-            return 200,fake_status(account)
+            return 200,fake_status(account,claims)
         with sqlite3.connect(datafile) as db:
             row=db.execute("SELECT ref,state FROM intents WHERE account=? AND ref=?",(account,payload["reference"])).fetchone()
             if not row:return 404,{}
@@ -103,7 +108,7 @@ def central_stage(sandbox, tmp_path, monkeypatch):
                     now=datetime.now(UTC)
                     db.execute("UPDATE intents SET state='verified',verified_at=?,expiry=? WHERE account=?",(now.isoformat(),(now+timedelta(days=30)).isoformat(),account))
             state=db.execute("SELECT state FROM intents WHERE account=?",(account,)).fetchone()[0]
-        return 200,{**fake_status(account),"verification":"confirmed" if state=="verified" else "pending"}
+        return 200,{**fake_status(account,claims),"verification":"confirmed" if state=="verified" else "pending"}
 
     monkeypatch.setattr(central, "_transport", transport)
     return {**f,"central_calls":calls,"control":control,"audit":audit,"central_repo":repo}
@@ -127,7 +132,7 @@ def test_central_status_and_real_workspace_identity(central_stage):
     assert result.status_code==200
     assert result.json()=={"enabled":True,"mode":"test","backend":"central","currency":"KES","amount_minor":50000,
         "period_days":30,"access_until":None,"test_pass_active":False,"production_entitlement":False,
-        "pending_channel":None,"pending_status":None,"payments":[]}
+        "pending_channel":None,"pending_status":None,"pending_owner_may_resume":False,"pending_popup_available":False,"pending_redirect_available":False,"payments":[]}
     action,claims,payload=f["central_calls"][-1]
     assert action=="status" and payload=={}
     workspace_id=f["base"].split("/")[-2]
@@ -177,7 +182,7 @@ def test_central_pending_replay_and_active_pass_never_touch_direct_ledger(centra
     assert first["backend"]=="central" and first["production_entitlement"] is False
     ref=first["reference"]
     assert central.REFERENCE.fullmatch(ref)
-    assert first["authorization_url"].startswith("https://checkout.paystack.com/")
+    assert first["authorization_url"] is None and "access_code" not in first
     again=checkout(f,key)
     assert again.status_code==200 and again.json()==first
     assert f["audit"].read_text().splitlines().count("initialize")==1
@@ -186,6 +191,8 @@ def test_central_pending_replay_and_active_pass_never_touch_direct_ledger(centra
     assert verify(f,ref,base=f["other_base"],headers=f["outsider"]).status_code==404
     current=status(f).json()
     assert current["pending_channel"]=="mobile_money" and current["pending_status"]=="awaiting-verification"
+    assert current["pending_owner_may_resume"] and current["pending_popup_available"] and current["pending_redirect_available"]
+    assert "access_code" not in current and "authorization_url" not in current
     assert current["payments"][0]["reference"]==ref and current["payments"][0]["state"]=="unconfirmed"
     assert "checkout_url" not in current["payments"][0] and "email" not in current["payments"][0]
     assert verify(f,ref).json()["status"]=="pending" and status(f).json()["access_until"] is None
@@ -296,3 +303,99 @@ def test_transport_is_bounded_no_redirect_and_never_relays_upstream_error(monkey
     use(HTTPError(url, 302, "redirect", {"Location":"https://unexpected.example/steal"}, io.BytesIO(b"secret-shaped response")))
     assert central._transport(url, "synthetic-assertion", {}) == (302, {})
     assert len(requests) == 3
+
+
+def resume(f, reference, flow="popup", headers=None, base=None, **extra):
+    return f["client"].post((base or f["base"])+"/resume", headers=headers or f["owner"],
+        json={"reference":reference,"flow":flow,**extra})
+
+
+def test_popup_same_intent_capability_owner_only_and_single_flow(central_stage):
+    f=central_stage
+    prepared=checkout(f).json()
+    ref=prepared["reference"]
+    assert prepared["authorization_url"] is None and "access_code" not in prepared
+    st=status(f)
+    assert "no-store" in st.headers["Cache-Control"]
+    assert "fixturePopup" not in st.text
+    popup=resume(f,ref)
+    assert popup.status_code==200 and "no-store" in popup.headers["Cache-Control"]
+    assert popup.json()=={"mode":"test","backend":"central","production_entitlement":False,"reference":ref,"access_code":"fixturePopup"+ref.replace("-","")}
+    redirect=resume(f,ref,"redirect")
+    assert redirect.status_code==200 and redirect.json()["authorization_url"]=="https://checkout.paystack.com/fixture-"+ref
+    assert "access_code" not in redirect.json()
+    assert resume(f,ref,amount=1).status_code==422
+    assert resume(f,ref,access_code="forged_code").status_code==422
+    assert resume(f,ref,headers=f["viewer"]).status_code==403
+    assert resume(f,ref,headers=f["outsider"]).status_code==404
+    assert resume(f,ref,headers=f["outsider"],base=f["other_base"]).status_code==409
+    assert resume(f,"hzb-test-"+str(uuid4())).status_code==409
+    # A second durable owner in the SAME workspace may verify, but cannot
+    # receive the original actor's Popup code or hosted URL.
+    with f["session"]() as db:
+        viewer = db.scalar(select(User).where(User.email=="viewer@example.org"))
+        membership=db.scalar(select(WorkspaceMember).where(WorkspaceMember.user_id==viewer.id))
+        membership.role=WorkspaceRole.OWNER;db.commit()
+    other=status(f,headers=f["viewer"]).json()
+    assert other["payments"][0]["reference"]==ref
+    assert other["pending_owner_may_resume"] is False and other["pending_popup_available"] is False
+    assert other["pending_redirect_available"] is False
+    assert resume(f,ref,headers=f["viewer"]).status_code==403
+    assert resume(f,ref,"redirect",headers=f["viewer"]).status_code==403
+    assert f["audit"].read_text().splitlines()==["initialize"]
+    assert verify(f,ref,headers=f["viewer"]).json()["status"]=="pending"
+    f["control"].write_text('{"state":"success"}')
+    assert verify(f,ref).json()["status"]=="success"
+    assert resume(f,ref).status_code==409
+    assert resume(f,ref,"redirect").status_code==409
+
+
+@pytest.mark.parametrize("flag",["noCode","invalidCode"])
+def test_redirect_only_when_provider_code_missing_or_unsafe(central_stage,flag):
+    f=central_stage
+    f["control"].write_text(json.dumps({"state":"pending",flag:True}))
+    ref=checkout(f).json()["reference"]
+    st=status(f).json()
+    assert st["pending_popup_available"] is False and st["pending_redirect_available"] is True
+    assert resume(f,ref).status_code==503
+    assert resume(f,ref,"redirect").json()["reference"]==ref
+    assert f["audit"].read_text().splitlines()==["initialize"]
+
+
+def test_explicit_local_popup_flag_and_uncertain_hold(central_stage,monkeypatch):
+    f=central_stage
+    monkeypatch.setattr(settings,"central_popup_test_enabled",False)
+    f["control"].write_text('{"state":"pending","loseInitialize":true}')
+    assert checkout(f).status_code==503
+    held=status(f).json()
+    ref=held["payments"][0]["reference"]
+    assert held["pending_popup_available"] is False and held["pending_redirect_available"] is False
+    assert resume(f,ref).status_code==409
+    assert resume(f,ref,"redirect").status_code==409
+    assert f["audit"].read_text().splitlines()==["initialize"]
+
+
+def test_popup_is_disabled_by_local_flag_even_for_valid_central_code(central_stage,monkeypatch):
+    f=central_stage
+    ref=checkout(f).json()["reference"]
+    monkeypatch.setattr(settings,"central_popup_test_enabled",False)
+    assert status(f).json()["pending_popup_available"] is False
+    assert resume(f,ref).status_code==503
+    assert resume(f,ref,"redirect").json()["reference"]==ref
+
+
+@pytest.mark.parametrize("overrides",[
+    {"ownerMayResume":False}, {"popupAvailable":False}, {"accessCode":"sk_test_bad_secret"},
+    {"accessCode":"pk_test_bad_secret"}, {"accessCode":"whsec_bad_secret"},
+    {"checkoutUrl":None},
+])
+def test_inconsistent_or_secret_shaped_upstream_popup_capability_rejected(central_stage,monkeypatch,overrides):
+    f=central_stage
+    checkout(f)
+    real=central._transport
+    def changed(*args):
+        code,data=real(*args)
+        data["pending"]={**data["pending"],**overrides}
+        return code,data
+    monkeypatch.setattr(central,"_transport",changed)
+    assert status(f).status_code==503

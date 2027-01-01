@@ -14,6 +14,7 @@ def create_app():
         os.environ.get("ZRAL_CENTRAL_STAGE_FIXTURE") != "1"
         or settings.central_billing_assertion_key != "Z" * 43
         or settings.paystack_billing_mode != "central-test"
+        or not settings.central_popup_test_enabled
         or settings.central_billing_origin != "https://billing.example.test"
         or settings.paystack_secret_key
     ):

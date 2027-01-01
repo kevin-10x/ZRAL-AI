@@ -2,6 +2,8 @@ import { useCallback, useEffect, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { api, ApiError, type BillingStatus, type Workspace } from '../services/api';
 import { useAuth } from '../contexts/AuthContext';
+import { durableStage } from '../stageConfig';
+import { openProviderPopup, trustedCheckoutUrl, validAccessCode } from '../services/paystackPopup';
 
 const money = (minor: number) => new Intl.NumberFormat('en-KE', { style: 'currency', currency: 'KES' }).format(minor / 100);
 const date = (value: string) => new Date(value).toLocaleString('en-KE', { timeZone: 'Africa/Nairobi' });
@@ -12,7 +14,8 @@ const idPattern = /^[a-f0-9-]{36}$/i;
 function validStatus(response: BillingStatus): boolean {
   return response.enabled === true && response.mode === 'test' && response.currency === 'KES' &&
     Number.isSafeInteger(response.amount_minor) && response.amount_minor > 0 && response.period_days === 30 &&
-    Array.isArray(response.payments) && (response.backend === undefined || (response.backend === 'central' && response.amount_minor === 50000 && response.production_entitlement === false && typeof response.test_pass_active === 'boolean'));
+    Array.isArray(response.payments) && (response.backend === undefined || (response.backend === 'central' && response.amount_minor === 50000 && response.production_entitlement === false && typeof response.test_pass_active === 'boolean' &&
+      typeof response.pending_owner_may_resume === 'boolean' && typeof response.pending_popup_available === 'boolean' && typeof response.pending_redirect_available === 'boolean'));
 }
 
 export default function Billing() {
@@ -81,7 +84,12 @@ export default function Billing() {
   }, [workspaceId, key, refresh]);
 
   const enabled = status !== null && loadedWorkspace === workspaceId && !busy && !loading;
-  const canCheckout = enabled && (!centralMode || (!status?.test_pass_active && status?.pending_status !== 'initialization-uncertain'));
+  const canCheckout = enabled && (!centralMode || (!status?.test_pass_active && !status?.pending_status));
+  const pendingReference = centralMode ? status?.payments.find(p => p.state === 'unconfirmed')?.reference : undefined;
+  const canResume = enabled && centralMode && !status?.test_pass_active && status?.pending_status === 'awaiting-verification' &&
+    status.pending_owner_may_resume === true && !!pendingReference && centralReference.test(pendingReference);
+  const canPopup = !!canResume && status?.pending_popup_available === true;
+  const canRedirect = !!canResume && status?.pending_redirect_available === true;
   async function checkout() {
     if (!canCheckout) return;
     setBusy(true); setMessage('');
@@ -93,12 +101,12 @@ export default function Billing() {
       const result = await api.billingCheckout(workspaceId, id, centralMode ? channel : undefined);
       if (centralMode) {
         if (result.mode !== 'test' || result.backend !== 'central' || result.production_entitlement !== false) throw new Error('Invalid central sandbox response');
-        if (!result.authorization_url) {
-          // A duplicate/uncertain checkout or active pass is not payment success.
-          if (result.reference && centralReference.test(result.reference)) setReference(result.reference);
-          setRefresh(n => n + 1);
-          return;
-        }
+        // Preparation is never a payment result or a navigation. Retrieve only
+        // the explicit same-intent capability on a subsequent user click.
+        if (result.authorization_url !== null) throw new Error('Unexpected checkout capability');
+        if (result.reference && centralReference.test(result.reference)) setReference(result.reference);
+        setRefresh(n => n + 1);
+        return;
       }
       if (!result.authorization_url || !result.reference) throw new Error('No hosted checkout URL');
       const url = new URL(result.authorization_url);
@@ -109,6 +117,29 @@ export default function Billing() {
       window.location.assign(url.href);
     } catch {
       setMessage('Checkout not confirmed. Reconnect and use Refresh status or Retry same checkout. No payment has been recorded by this screen.');
+    } finally { setBusy(false); }
+  }
+  async function resume(flow: 'popup' | 'redirect') {
+    const target = pendingReference;
+    if (!target || !(flow === 'popup' ? canPopup : canRedirect)) return;
+    if (flow === 'redirect' && !window.confirm('Close any existing Paystack Popup first. Open the same test reference in Paystack hosted checkout? Do not pay twice.')) return;
+    setBusy(true); setMessage('');
+    try {
+      const capability = await api.billingResume(workspaceId, target, flow);
+      if (capability.mode !== 'test' || capability.backend !== 'central' || capability.production_entitlement !== false || capability.reference !== target) throw new Error('Mismatched test checkout capability');
+      setReference(target);
+      if (flow === 'popup') {
+        if (!validAccessCode(capability.access_code) || capability.authorization_url !== undefined) throw new Error('Invalid test Popup capability');
+        // No access code is put into React state, DOM, URL, browser storage or logs.
+        setMessage('Paystack Popup requested. Complete or close it, then Verify test payment. No payment is confirmed yet.');
+        await openProviderPopup(capability.access_code, undefined, () => setMessage('Popup unavailable. Verify the existing reference or explicitly open hosted fallback.'));
+      } else {
+        const url = trustedCheckoutUrl(capability.authorization_url);
+        if (!url || capability.access_code !== undefined) throw new Error('Invalid hosted test checkout capability');
+        window.location.assign(url);
+      }
+    } catch {
+      setMessage('Secure checkout unavailable or no longer pending. Refresh status and verify the existing reference. Do not make another payment.');
     } finally { setBusy(false); }
   }
   async function verify(target = reference) {
@@ -145,7 +176,7 @@ export default function Billing() {
     setReference(''); setRequestId(''); sessionStorage.removeItem(storageKey); sessionStorage.removeItem(storageKey + ':channel'); setMessage('Ready for a new test checkout.');
   }
   return <div className="workspace-page"><main className="workspace-main billing-main">
-    <button className="secondary-button" type="button" onClick={() => navigate('/workspaces')}>← Workspaces</button>
+    <button className="secondary-button" type="button" onClick={() => durableStage ? window.location.assign('/workspaces') : navigate('/workspaces')}>← Workspaces</button>
     <h1>Workspace billing — test mode</h1>
     <p>Sandbox only. No real charges, automatic renewals, or production access changes.</p>
     <form className="auth-form" onSubmit={(e) => e.preventDefault()}>
@@ -157,14 +188,20 @@ export default function Billing() {
       {loading && <p>Checking sandbox availability…</p>}
       {status && loadedWorkspace === workspaceId && <>
         <p>Test price: {money(status.amount_minor)} for 30 days, one-time prepaid renewal.</p>
-        <p>Pay by available sandbox methods on Paystack hosted checkout. M-Pesa and card access depend on the merchant's test account. No automatic debit.</p>
+        <p>Pay only inside the official Paystack Popup or hosted fallback. M-Pesa and card access depend on the merchant's test account. No automatic debit. Enter any OTP, PIN, card or bank 3DS details only in the provider/bank interface; Hauzral will never collect them.</p>
         <p>Recorded test access until (EAT): {status.access_until ? date(status.access_until) : 'No verified sandbox payment'}</p>
         {centralMode && <><p>Central sandbox: KES 500 per workspace per 30 days. No live AI quota or unlimited generation included.</p>
           <label className="auth-field"><span>Test payment channel</span><select value={channel} disabled={!canCheckout || !!requestId || !!status.pending_channel} onChange={e => setChannel(e.target.value === 'card' ? 'card' : 'mobile_money')}><option value="mobile_money">M-Pesa / mobile money (test)</option><option value="card">Card (test)</option></select></label>
           {status.test_pass_active && <p>Verified test pass active. Manual renewal opens after expiry; no automatic debit.</p>}
           {status.pending_status === 'initialization-uncertain' && <p role="alert">Checkout response uncertain. Verify the existing reference or ask the staging operator to reconcile. Do not start another payment.</p>}
+          {status.pending_status === 'awaiting-verification' && !status.pending_owner_may_resume && <p>Only the owner who created this checkout can resume it. Other workspace owners may verify the existing reference.</p>}
+          {status.pending_status === 'awaiting-verification' && status.pending_owner_may_resume && <div>
+            <p>Reference prepared. Open Paystack, then manually verify this reference after it closes. Opening or closing the Popup does not confirm payment.</p>
+            <button type="button" className="primary-button" disabled={!canPopup} onClick={() => void resume('popup')}>Open secure Paystack Popup (test)</button>
+            <button type="button" className="secondary-button" disabled={!canRedirect} onClick={() => void resume('redirect')}>Open hosted checkout fallback (same reference)</button>
+          </div>}
         </>}
-        <button type="button" className="primary-button" disabled={!canCheckout} onClick={() => void checkout()}>{centralMode && status.pending_status ? 'Resume existing test checkout' : requestId ? 'Retry same test checkout' : 'Open Paystack test checkout'}</button>
+        <button type="button" className="primary-button" disabled={!canCheckout} onClick={() => void checkout()}>{centralMode ? requestId ? 'Retry same test preparation' : 'Prepare test checkout' : requestId ? 'Retry same test checkout' : 'Open Paystack test checkout'}</button>
         {requestId && !centralMode && <button type="button" className="secondary-button" disabled={!enabled} onClick={resetIntent}>Start a different test checkout</button>}
       </>}
       <label className="auth-field"><span>Checkout reference</span><input value={reference} disabled={!enabled} onChange={(e) => setReference(e.target.value)} placeholder={centralMode ? "hzb-test-…" : "zral-…"} maxLength={centralMode ? 45 : 37} /></label>

@@ -162,11 +162,13 @@ export type BillingStatus = {
   enabled: boolean; mode: 'test'; currency: 'KES'; amount_minor: number; period_days: number; access_until: string | null; payments: BillingPayment[];
   backend?: 'central'; test_pass_active?: boolean; production_entitlement?: false;
   pending_channel?: 'card' | 'mobile_money' | null; pending_status?: 'awaiting-verification' | 'initialization-uncertain' | null;
+  pending_owner_may_resume?: boolean; pending_popup_available?: boolean; pending_redirect_available?: boolean;
 }
 const billingTimeout = () => AbortSignal.timeout(12000);
 export const api = {
   billing: (workspaceId: string) => request<BillingStatus>(`/workspaces/${encodeURIComponent(workspaceId)}/billing`, { signal: billingTimeout() }),
   billingCheckout: (workspaceId: string, requestId: string, channel?: 'card' | 'mobile_money') => request<{ mode: 'test'; reference: string | null; authorization_url: string | null; backend?: 'central'; pending_status?: string | null; test_pass_active?: boolean; production_entitlement?: false }>(`/workspaces/${encodeURIComponent(workspaceId)}/billing/checkout`, { method: 'POST', body: { request_id: requestId, ...(channel ? { channel } : {}) }, signal: billingTimeout() }),
+  billingResume: (workspaceId: string, reference: string, flow: 'popup' | 'redirect') => request<{ mode: 'test'; backend: 'central'; production_entitlement: false; reference: string; access_code?: string; authorization_url?: string }>(`/workspaces/${encodeURIComponent(workspaceId)}/billing/resume`, { method: 'POST', body: { reference, flow }, signal: billingTimeout() }),
   billingVerify: (workspaceId: string, reference: string) => request<{ mode: 'test'; status: 'success' | 'pending'; access_until: string | null; backend?: 'central'; test_pass_active?: boolean; production_entitlement?: false }>(`/workspaces/${encodeURIComponent(workspaceId)}/billing/verify`, { method: 'POST', body: { reference }, signal: billingTimeout() }),
   register: (payload: { full_name: string; email: string; password: string }) => request<User>('/auth/register', { method: 'POST', body: payload }),
   login: (payload: { email: string; password: string }) => request<TokenResponse>('/auth/login', { method: 'POST', body: payload }),

@@ -27,6 +27,7 @@ REFERENCE = re.compile(r"hzb-test-[a-f0-9-]{36}\Z")
 FIXTURE_EMAIL = re.compile(r"[a-zA-Z0-9._+-]+@example\.(com|org|net)\Z")
 KEY = re.compile(r"[A-Za-z0-9_-]{43,128}\Z")
 CHANNELS = {"card", "mobile_money"}
+ACCESS_CODE = re.compile(r"(?!sk_|pk_|whsec_)[A-Za-z0-9_-]{8,128}\Z")
 MAX_RESPONSE = 64 * 1024
 
 
@@ -127,9 +128,29 @@ def _payment(record: dict, *, pending: bool) -> dict:
         url = record.get("checkoutUrl")
         if status not in {"awaiting-verification", "initialization-uncertain"}:
             raise ValueError()
-        if (status == "awaiting-verification" and not is_checkout_url(url)) or (status == "initialization-uncertain" and url is not None):
+        # Ownership is mandatory. A second owner may see/verify the same
+        # workspace reference, but never gets its initiation capability.
+        owner = record.get("ownerMayResume")
+        popup = record.get("popupAvailable")
+        if type(owner) is not bool or type(popup) is not bool or "accessCode" not in record:
             raise ValueError()
-        result.update({"status": status, "checkout_url": url})
+        code = record["accessCode"]
+        if url is not None and not is_checkout_url(url):
+            raise ValueError()
+        if code is not None and (not isinstance(code, str) or not ACCESS_CODE.fullmatch(code)):
+            raise ValueError()
+        if not owner and (url is not None or code is not None or popup):
+            raise ValueError()
+        if status == "initialization-uncertain" and (url is not None or code is not None or popup):
+            raise ValueError()
+        if popup != bool(owner and status == "awaiting-verification" and url is not None and code is not None):
+            raise ValueError()
+        if code is not None and not popup:
+            raise ValueError()
+        result.update({
+            "status": status, "checkout_url": url, "access_code": code,
+            "owner_may_resume": owner, "popup_available": popup,
+        })
     else:
         result["verified_at"] = _timestamp(record.get("verifiedAt"))
     return result
@@ -193,14 +214,14 @@ def call(settings: Settings, member: WorkspaceMember, action: str, payload: dict
     return view
 
 
-def app_status(view: dict) -> dict:
+def app_status(view: dict, settings: Settings) -> dict:
     """Only safe rendering fields; no signed assertion, email, key or production grants."""
     payments = []
     if view["pending"]:
         p = view["pending"]
         payments.append({
             "reference": p["reference"], "state": "unconfirmed", "amount_minor": AMOUNT_MINOR,
-            "created_at": None, "access_until": None, "can_resume": p["checkout_url"] is not None,
+            "created_at": None, "access_until": None, "can_resume": p["owner_may_resume"] and (p["checkout_url"] is not None or (settings.central_popup_test_enabled and p["popup_available"])),
             "channel": p["channel"], "request_id": None,
         })
     if view["receipt"]:
@@ -216,5 +237,35 @@ def app_status(view: dict) -> dict:
         "test_pass_active": view["active"], "production_entitlement": False,
         "pending_channel": view["pending"]["channel"] if view["pending"] else None,
         "pending_status": view["pending"]["status"] if view["pending"] else None,
+        "pending_owner_may_resume": bool(view["pending"] and view["pending"]["owner_may_resume"]),
+        "pending_popup_available": bool(settings.central_popup_test_enabled and view["pending"] and view["pending"]["popup_available"]),
+        "pending_redirect_available": bool(view["pending"] and view["pending"]["owner_may_resume"] and view["pending"]["checkout_url"]),
         "payments": payments,
     }
+
+
+def resume_capability(view: dict, settings: Settings, reference: str, flow: str) -> dict:
+    """One same-intent capability, only after a fresh owner-scoped status read.
+
+    This does not call initialize or verify. Browser must explicitly request
+    one flow; never disclose both capabilities in status/history or checkout.
+    """
+    pending = view["pending"]
+    if pending is None or pending["reference"] != reference or view["active"]:
+        raise HTTPException(409, "This test reference is not pending; refresh status")
+    if not pending["owner_may_resume"]:
+        raise HTTPException(403, "Only the initiating owner can resume this test checkout")
+    if pending["status"] != "awaiting-verification":
+        raise HTTPException(409, "Checkout uncertain; verify the existing reference instead")
+    response = {"mode": "test", "backend": "central", "production_entitlement": False, "reference": reference}
+    if flow == "popup":
+        if not settings.central_popup_test_enabled or not pending["popup_available"] or not pending["access_code"]:
+            raise HTTPException(503, "Secure test Popup unavailable; check existing reference or use hosted fallback")
+        response["access_code"] = pending["access_code"]
+    elif flow == "redirect":
+        if not pending["checkout_url"]:
+            raise HTTPException(409, "Hosted test checkout unavailable; verify existing reference")
+        response["authorization_url"] = pending["checkout_url"]
+    else:
+        raise HTTPException(422, "Choose a supported test checkout flow")
+    return response

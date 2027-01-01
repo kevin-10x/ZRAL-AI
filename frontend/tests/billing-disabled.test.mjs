@@ -47,7 +47,7 @@ test('actual Node demo refuses all billing even with test configuration', async 
     const workspaces = await (await fetch(base + '/workspaces', { headers })).json();
     const path = base + '/workspaces/' + workspaces[0].id + '/billing';
     assert.equal((await fetch(path)).status, 401);
-    for (const [suffix, method] of [['', 'GET'], ['/checkout', 'POST'], ['/verify', 'POST']]) {
+    for (const [suffix, method] of [['', 'GET'], ['/checkout', 'POST'], ['/resume', 'POST'], ['/verify', 'POST']]) {
       const response = await fetch(path + suffix, { method, headers, ...(method === 'POST' ? { body: '{}' } : {}) });
       assert.equal(response.status, 503);
       assert.match((await response.json()).detail, /isolated PostgreSQL/);

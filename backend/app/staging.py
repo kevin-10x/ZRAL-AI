@@ -35,6 +35,7 @@ def validate_private_stage() -> None:
         and not settings.openai_api_key and not os.getenv("GEMINI_API_KEY")
         and settings.paystack_billing_mode in {"disabled", "test", "central-test"}
         and not settings.paystack_secret_key.startswith("sk_live_")
+        and (not settings.central_popup_test_enabled or settings.paystack_billing_mode == "central-test")
     ):
         raise RuntimeError("Private stage requires local staging configuration, synthetic DB, and no live AI/payment credentials")
     if engine is None:
@@ -65,10 +66,23 @@ def create_app():
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["X-Frame-Options"] = "DENY"
+        # The third-party SDK is allowed only in a private central billing
+        # document, behind an explicit test flag. No wildcard origins or
+        # direct provider API calls from the SPA; unverified dependencies
+        # remain blocked and the user can choose same-intent hosted fallback.
+        popup_document = (
+            settings.central_popup_test_enabled
+            and settings.paystack_billing_mode == "central-test"
+            and request.method == "GET"
+            and request.url.path == "/billing"
+        )
+        script = "'self' https://js.paystack.co/v2/inline.js" if popup_document else "'self'"
+        frame = "https://checkout.paystack.com https://standard.paystack.co" if popup_document else "'none'"
+        connect = "'self' https://checkout.paystack.com https://standard.paystack.co" if popup_document else "'self'"
         response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-            "img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; "
-            "object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
+            f"default-src 'self'; script-src {script}; style-src 'self' 'unsafe-inline'; "
+            f"img-src 'self' data: blob:; font-src 'self' data:; connect-src {connect}; "
+            f"frame-src {frame}; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
         )
         return response
 
