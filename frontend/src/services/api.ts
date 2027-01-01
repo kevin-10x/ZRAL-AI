@@ -154,7 +154,13 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   return response.json() as Promise<T>;
 }
 
+export type BillingStatus = {
+  enabled: boolean; mode: 'test'; currency: 'KES'; amount_minor: number; period_days: number; access_until: string | null;
+}
 export const api = {
+  billing: (workspaceId: string) => request<BillingStatus>(`/workspaces/${encodeURIComponent(workspaceId)}/billing`),
+  billingCheckout: (workspaceId: string, requestId: string) => request<{ mode: 'test'; reference: string; authorization_url: string }>(`/workspaces/${encodeURIComponent(workspaceId)}/billing/checkout`, { method: 'POST', body: { request_id: requestId } }),
+  billingVerify: (workspaceId: string, reference: string) => request<{ mode: 'test'; status: 'success' | 'pending'; access_until: string | null }>(`/workspaces/${encodeURIComponent(workspaceId)}/billing/verify`, { method: 'POST', body: { reference } }),
   register: (payload: { full_name: string; email: string; password: string }) => request<User>('/auth/register', { method: 'POST', body: payload }),
   login: (payload: { email: string; password: string }) => request<TokenResponse>('/auth/login', { method: 'POST', body: payload }),
   me: () => request<User>('/auth/me'),

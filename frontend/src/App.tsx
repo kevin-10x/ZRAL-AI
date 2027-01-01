@@ -4,6 +4,7 @@ import { Navigate, Route, Routes, useNavigate } from 'react-router-dom';
 import Login from './pages/Login';
 import Register from './pages/Register';
 import Workspaces from './pages/Workspaces';
+import Billing from './pages/Billing';
 import ProtectedRoute from './components/ProtectedRoute';
 import Projects from './pages/Projects';
 import ProjectDetails from './pages/ProjectDetails';
@@ -126,6 +127,7 @@ export default function App() {
     <Route path="/login" element={<Login />} />
     <Route path="/register" element={<Register />} />
     <Route path="/services" element={<Services />} />
+    <Route path="/billing" element={<ProtectedRoute><Billing /></ProtectedRoute>} />
     <Route path="/workspaces" element={<ProtectedRoute><Workspaces /></ProtectedRoute>} />
     <Route path="/projects" element={<ProtectedRoute><Projects /></ProtectedRoute>} />
     <Route path="/projects/:projectId" element={<ProtectedRoute><ProjectDetails /></ProtectedRoute>} />
